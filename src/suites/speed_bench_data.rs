@@ -21,6 +21,15 @@ pub const TURNS_PLACEHOLDER: &str =
 
 pub const MODEL_OPT_PINNED_REF: &str = "2b33d15b9c0fb8a8a954c389c6305084917fc46c";
 const MODEL_OPT_RAW_BASE: &str = "https://raw.githubusercontent.com/NVIDIA/Model-Optimizer";
+const VENV_DEPS_VERSION: &str = "v2";
+const VENV_PIP_PACKAGES: &[&str] = &[
+    "datasets>=3.1.0",
+    "pandas",
+    "tiktoken>=0.12.0",
+    "pyarrow",
+    "aiohttp",
+    "requests",
+];
 
 pub const QUALITATIVE_CATEGORY_ORDER: &[&str] = &[
     "coding",
@@ -427,11 +436,15 @@ async fn prepare_split_in_cache(
         fs::write(&ref_marker, format!("{MODEL_OPT_PINNED_REF}\n"))?;
     }
 
-    // 2. Ensure isolated Python venv with `datasets`, `pandas`, `tiktoken`, `pyarrow`
+    // 2. Ensure isolated Python venv with `datasets`, `pandas`, `tiktoken`, `pyarrow`, `aiohttp`, `requests`
+    // (`fsspec`'s HTTPFileSystem requires both `requests` and `aiohttp` when loading upstream
+    // HTTPS JSONL/JSON files such as LiveCodeBench/RoleBench/CoSER; `datasets>=5` no longer
+    // pulls in `aiohttp` automatically).
     let venv_dir = root.join("venv");
     let venv_py = venv_dir.join("bin/python");
     let deps_marker = venv_dir.join(".deps_ready");
-    if !venv_py.is_file() || !deps_marker.is_file() {
+    let venv_missing = !venv_py.is_file();
+    if venv_missing {
         let host_py = find_python310_plus().await?;
         emit(SuiteEvent::Status(format!(
             "SPEED-Bench: creating isolated venv with {host_py} (one-time setup)..."
@@ -448,20 +461,16 @@ async fn prepare_split_in_cache(
                 String::from_utf8_lossy(&mk.stderr).trim()
             );
         }
+    }
+    if venv_missing || !deps_marker_matches(&deps_marker) {
         emit(SuiteEvent::Status(
-            "SPEED-Bench: installing datasets/pandas/tiktoken/pyarrow into cache venv...".into(),
+            "SPEED-Bench: installing datasets/pandas/tiktoken/pyarrow/aiohttp into cache venv..."
+                .into(),
         ));
         let pip = venv_dir.join("bin/pip");
         let inst = Command::new(&pip)
-            .args([
-                "install",
-                "--disable-pip-version-check",
-                "--no-input",
-                "datasets>=3.1.0",
-                "pandas",
-                "tiktoken>=0.12.0",
-                "pyarrow",
-            ])
+            .args(["install", "--disable-pip-version-check", "--no-input"])
+            .args(VENV_PIP_PACKAGES)
             .output()
             .await
             .context("failed running pip install for SPEED-Bench")?;
@@ -473,7 +482,7 @@ async fn prepare_split_in_cache(
                 tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
             );
         }
-        fs::write(&deps_marker, "ok\n")?;
+        fs::write(&deps_marker, format!("{VENV_DEPS_VERSION}\n"))?;
     }
 
     // 3. Run NVIDIA's `SPEEDBench.prepare_data(...)` and emit `test.jsonl`
@@ -568,6 +577,12 @@ print(f"Wrote {len(inst._resolved_dataset)} rows to {jsonl_path}")
         let _ = fs::remove_file(&skip_marker);
     }
     Ok(())
+}
+
+fn deps_marker_matches(marker: &Path) -> bool {
+    fs::read_to_string(marker)
+        .map(|s| s.trim() == VENV_DEPS_VERSION)
+        .unwrap_or(false)
 }
 
 async fn find_python310_plus() -> Result<String> {
@@ -668,5 +683,26 @@ mod tests {
             Some(("32k", "throughput_32k", 32768))
         );
         assert_eq!(normalize_isl_spec("999k"), None);
+    }
+
+    #[test]
+    fn venv_deps_include_http_fsspec_packages_and_invalidate_v1_marker() {
+        assert!(VENV_PIP_PACKAGES.contains(&"aiohttp"));
+        assert!(VENV_PIP_PACKAGES.contains(&"requests"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "astrolabe-deps-marker-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        assert!(!deps_marker_matches(&tmp));
+
+        // Legacy v0.1.6 marker ("ok") must trigger a pip upgrade to install aiohttp
+        fs::write(&tmp, "ok\n").unwrap();
+        assert!(!deps_marker_matches(&tmp));
+
+        fs::write(&tmp, format!("{VENV_DEPS_VERSION}\n")).unwrap();
+        assert!(deps_marker_matches(&tmp));
+        let _ = fs::remove_file(&tmp);
     }
 }
