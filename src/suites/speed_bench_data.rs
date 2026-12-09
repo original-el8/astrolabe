@@ -442,9 +442,13 @@ async fn prepare_split_in_cache(
     // pulls in `aiohttp` automatically).
     let venv_dir = root.join("venv");
     let venv_py = venv_dir.join("bin/python");
+    let venv_pip = venv_dir.join("bin/pip");
     let deps_marker = venv_dir.join(".deps_ready");
-    let venv_missing = !venv_py.is_file();
+    let venv_missing = venv_needs_create(&venv_dir);
     if venv_missing {
+        if venv_dir.exists() {
+            let _ = fs::remove_dir_all(&venv_dir);
+        }
         let host_py = find_python310_plus().await?;
         emit(SuiteEvent::Status(format!(
             "SPEED-Bench: creating isolated venv with {host_py} (one-time setup)..."
@@ -467,8 +471,7 @@ async fn prepare_split_in_cache(
             "SPEED-Bench: installing datasets/pandas/tiktoken/pyarrow/aiohttp into cache venv..."
                 .into(),
         ));
-        let pip = venv_dir.join("bin/pip");
-        let inst = Command::new(&pip)
+        let inst = Command::new(&venv_pip)
             .args(["install", "--disable-pip-version-check", "--no-input"])
             .args(VENV_PIP_PACKAGES)
             .output()
@@ -577,6 +580,10 @@ print(f"Wrote {len(inst._resolved_dataset)} rows to {jsonl_path}")
         let _ = fs::remove_file(&skip_marker);
     }
     Ok(())
+}
+
+fn venv_needs_create(venv_dir: &Path) -> bool {
+    !venv_dir.join("bin/python").is_file() || !venv_dir.join("bin/pip").is_file()
 }
 
 fn deps_marker_matches(marker: &Path) -> bool {
@@ -690,19 +697,24 @@ mod tests {
         assert!(VENV_PIP_PACKAGES.contains(&"aiohttp"));
         assert!(VENV_PIP_PACKAGES.contains(&"requests"));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "astrolabe-deps-marker-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&tmp);
-        assert!(!deps_marker_matches(&tmp));
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(".deps_ready");
+        assert!(!deps_marker_matches(&marker));
 
         // Legacy v0.1.6 marker ("ok") must trigger a pip upgrade to install aiohttp
-        fs::write(&tmp, "ok\n").unwrap();
-        assert!(!deps_marker_matches(&tmp));
+        fs::write(&marker, "ok\n").unwrap();
+        assert!(!deps_marker_matches(&marker));
 
-        fs::write(&tmp, format!("{VENV_DEPS_VERSION}\n")).unwrap();
-        assert!(deps_marker_matches(&tmp));
-        let _ = fs::remove_file(&tmp);
+        fs::write(&marker, format!("{VENV_DEPS_VERSION}\n")).unwrap();
+        assert!(deps_marker_matches(&marker));
+
+        // Partial/interrupted venv (python present without pip) must trigger clean recreate
+        let venv = dir.path().join("venv");
+        assert!(venv_needs_create(&venv));
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::write(venv.join("bin/python"), "").unwrap();
+        assert!(venv_needs_create(&venv));
+        fs::write(venv.join("bin/pip"), "").unwrap();
+        assert!(!venv_needs_create(&venv));
     }
 }
