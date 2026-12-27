@@ -574,6 +574,8 @@ pub fn sample_local_topology(
         _ => "local-nvml",
     };
 
+    reconcile_local_attribution(&mut gpus, has_nvml);
+
     ClusterTopology {
         mode: mode.into(),
         cluster_name: None,
@@ -587,6 +589,21 @@ pub fn sample_local_topology(
             error: None,
             gpus,
         }],
+    }
+}
+
+/// Reconciles fallback `used_by_flare` attribution once NVIDIA and AMD GPUs are combined so a
+/// local hybrid box running on AMD never falsely marks its idle NVIDIA card active, and an idle
+/// AMD-only host still populates `active_flare_gpus()`.
+fn reconcile_local_attribution(gpus: &mut [GpuTelemetry], has_nvml: bool) {
+    if !gpus.is_empty() && !gpus.iter().any(|g| g.used_by_flare) {
+        if gpus.len() == 1 {
+            gpus[0].used_by_flare = true;
+        } else if !has_nvml {
+            for g in gpus.iter_mut() {
+                g.used_by_flare = true;
+            }
+        }
     }
 }
 
@@ -879,5 +896,29 @@ mod tests {
             &remote_orbit,
             &opts
         ));
+    }
+
+    #[test]
+    fn reconciles_local_hybrid_and_amd_only_attribution() {
+        // Hybrid (1 idle RTX + 1 active AMD): RTX must stay idle.
+        let mut hybrid = vec![mk_gpu("host", false), mk_gpu("host", true)];
+        reconcile_local_attribution(&mut hybrid, true);
+        assert!(!hybrid[0].used_by_flare);
+        assert!(hybrid[1].used_by_flare);
+
+        // Single NVIDIA with no PID match: fallback marks it active.
+        let mut single_nv = vec![mk_gpu("host", false)];
+        reconcile_local_attribution(&mut single_nv, true);
+        assert!(single_nv[0].used_by_flare);
+
+        // Multi-GPU AMD-only with no PID match: marks all active.
+        let mut multi_amd = vec![mk_gpu("host", false), mk_gpu("host", false)];
+        reconcile_local_attribution(&mut multi_amd, false);
+        assert!(multi_amd.iter().all(|g| g.used_by_flare));
+
+        // Multi-GPU NVIDIA-only with no PID match: leaves unmarked (preserves upstream behavior).
+        let mut multi_nv = vec![mk_gpu("host", false), mk_gpu("host", false)];
+        reconcile_local_attribution(&mut multi_nv, true);
+        assert!(multi_nv.iter().all(|g| !g.used_by_flare));
     }
 }

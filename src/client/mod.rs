@@ -2061,7 +2061,7 @@ llamacpp:kv_cache_usage_ratio 0.05
 
         // Mixed suite must rewrite Anthropic events to ChatCompletions and record them cleanly.
         chat_hits.store(0, Ordering::SeqCst);
-        let events = vec![crate::models::MixedTraceEvent {
+        let event = crate::models::MixedTraceEvent {
             event_id: 1,
             session_id: "s1".into(),
             turn_index: 0,
@@ -2076,10 +2076,10 @@ llamacpp:kv_cache_usage_ratio 0.05
                 content: "hi".into(),
             }],
             needle_expected: None,
-        }];
+        };
         let tmp = tempfile::tempdir().unwrap();
         let trace_path = tmp.path().join("trace.jsonl");
-        let line = serde_json::to_string(&events[0]).unwrap();
+        let line = serde_json::to_string(&event).unwrap();
         std::fs::write(&trace_path, format!("{line}\n")).unwrap();
         let mixed_res = crate::suites::mixed::run_mixed_suite(
             &client,

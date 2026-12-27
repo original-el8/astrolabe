@@ -550,8 +550,8 @@ pub async fn run_smoke_suite(
                     ),
                 )
             }
-            (Some(b), Some(a)) if a.kv_usage_ratio.is_some() => {
-                let ratio = a.kv_usage_ratio.unwrap_or(0.0).clamp(0.0, 1.0);
+            (Some(b), Some(a)) if a.kv_used_ratio().is_some() => {
+                let ratio = a.kv_used_ratio().unwrap_or(0.0);
                 let ok = a.active == 0 && ratio < 1.0;
                 (
                     ok,

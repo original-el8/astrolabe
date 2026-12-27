@@ -52,14 +52,7 @@ pub fn sample_local_amd_gpus(
         .collect();
     card_names.sort();
 
-    let (host_mem_total, _) = read_host_meminfo();
-    let mut local_attr = AmdProcAttribution::default();
-    match target_pid {
-        Some(pid) => collect_pid_amd_devices(pid, &mut local_attr),
-        None => collect_serving_procs_amd_devices(&mut local_attr),
-    }
-
-    let mut gpus = Vec::new();
+    let mut amd_cards = Vec::new();
     for card_name in card_names {
         let dev = drm_dir.join(&card_name).join("device");
         let vendor = read_trimmed(dev.join("vendor")).unwrap_or_default();
@@ -73,6 +66,22 @@ pub fn sample_local_amd_gpus(
         if driver != "amdgpu" {
             continue;
         }
+        amd_cards.push((card_name, dev));
+    }
+
+    if amd_cards.is_empty() {
+        return Err("no amdgpu devices found in /sys/class/drm".into());
+    }
+
+    let (host_mem_total, _) = read_host_meminfo();
+    let mut local_attr = AmdProcAttribution::default();
+    match target_pid {
+        Some(pid) => collect_pid_amd_devices(pid, &mut local_attr),
+        None => collect_serving_procs_amd_devices(&mut local_attr),
+    }
+
+    let mut gpus = Vec::new();
+    for (card_name, dev) in amd_cards {
 
         let mut raw = AmdCardRaw {
             card_name: card_name.clone(),

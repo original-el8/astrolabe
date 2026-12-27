@@ -304,8 +304,6 @@ pub fn sample_local_gpus(
                         gpu.used_by_flare = true;
                     }
                 }
-            } else if gpus.len() == 1 {
-                gpus[0].used_by_flare = true;
             }
         }
 

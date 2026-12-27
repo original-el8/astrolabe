@@ -165,8 +165,8 @@ astrolabe --no-ssh-telemetry
 
 Astrolabe is built primarily for Hyperflare/Helios, but also detects and benchmarks **`llama.cpp`** (`llama-server`) and **`gufo`** (`gufo serve`) out of the box:
 
-- **Auto-discovery & Detection**: Discovers local `llama-server` and `gufo serve` processes and identifies the engine from `/v1/models`, `/props` (`n_ctx`, `total_slots`, default temperature, vision modality), and Prometheus `/metrics` (`llamacpp:*` / `gufo_*`). Probes `/ready` first so `gufo` stays gated until model weights finish loading.
-- **Token Calibration & Thinking Controls**: Falls back to `POST /tokenize` when `/v1/messages/count_tokens` is unavailable, and maps thinking controls to engine-appropriate fields (`reasoning_budget_tokens` and `chat_template_kwargs.enable_thinking`).
+- **Auto-discovery & Detection**: Discovers local `llama-server` and `gufo serve` processes and identifies the engine from `/v1/models`, `/props` (`n_ctx`, `total_slots`, default temperature, vision modality), and Prometheus `/metrics` (`llamacpp:*` / `gufo_*`). Probes `/health` first (falling back to `/ready` on `404`/`405`) so `gufo` stays gated while loading with zero extra roundtrips on Flare and `llama.cpp`.
+- **Token Calibration & Thinking Controls**: Falls back to `POST /apply-template` + `POST /tokenize` (or text-only `POST /tokenize`) when `/v1/messages/count_tokens` is unavailable, and maps thinking controls to engine-appropriate fields (`reasoning_budget_tokens` and `chat_template_kwargs.enable_thinking`).
 - **Optional Endpoint Handling**: Gracefully skips unsupported optional APIs (`/v1/messages`, `count_tokens`, `/v1/responses`) on `llama.cpp` smoke runs when they return `404`/`405`/`501`, and rewrites Anthropic events to OpenAI Chat Completions in mixed-traffic runs.
 
 ---

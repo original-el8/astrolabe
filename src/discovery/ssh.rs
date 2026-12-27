@@ -319,11 +319,7 @@ fn merge_remote_topologies(
         });
     }
 
-    let mode = match (has_nvml, has_amd) {
-        (true, true) => "ssh-hybrid",
-        (false, true) => "ssh-amd",
-        _ => "ssh-nvml",
-    };
+    let mode = ssh_mode(has_nvml, has_amd);
 
     Ok(ClusterTopology {
         mode: mode.into(),
@@ -332,6 +328,14 @@ fn merge_remote_topologies(
         group_id: None,
         hosts,
     })
+}
+
+fn ssh_mode(has_nvml: bool, has_amd: bool) -> &'static str {
+    match (has_nvml, has_amd) {
+        (true, true) => "ssh-hybrid",
+        (false, true) => "ssh-amd",
+        _ => "ssh-nvml",
+    }
 }
 
 fn sample_single_remote_topology(ssh_target: &str) -> Result<ClusterTopology, String> {
@@ -458,8 +462,6 @@ pub(crate) fn parse_remote_telemetry(
                     amd_kfd_active = true;
                 } else if trimmed.starts_with("renderD") {
                     active_amd_renders.insert(trimmed.to_string());
-                } else if !trimmed.is_empty() {
-                    amd_kfd_active = true;
                 }
             }
             _ => {}
@@ -514,11 +516,7 @@ pub(crate) fn parse_remote_telemetry(
         }
     }
 
-    let mode = match (has_nvidia, has_amd) {
-        (true, true) => "ssh-hybrid",
-        (false, true) => "ssh-amd",
-        _ => "ssh-nvml",
-    };
+    let mode = ssh_mode(has_nvidia, has_amd);
 
     Ok(ClusterTopology {
         mode: mode.into(),
@@ -759,11 +757,11 @@ GPU-4090, 1234, /usr/local/bin/llama-server
         assert_eq!(cands_user, vec!["ops@node0,alice@node1"]);
 
         let t1 = parse_remote_telemetry(
-            "node0\n---AMDGPU---\nCARD_START\ncard=card1\npci_dev=0x1586\nbusy=80\nvram_total=536870912\nvram_used=450000000\ngtt_total=134299615232\ngtt_used=40000000000\ntemp_mc=61000\npower_uw=85000000\nfreq_hz=2400000000\npp_dpm_sclk=0: 600Mhz 1: 2400Mhz * 2: 2900Mhz\n---AMDPROC---\ngufo\n",
+            "node0\n---AMDGPU---\nCARD_START\ncard=card1\nrender=renderD128\npci_dev=0x1586\nbusy=80\nvram_total=536870912\nvram_used=450000000\ngtt_total=134299615232\ngtt_used=40000000000\ntemp_mc=61000\npower_uw=85000000\nfreq_hz=2400000000\npp_dpm_sclk=0: 600Mhz 1: 2400Mhz * 2: 2900Mhz\n---AMDPROC---\nrenderD128\n",
             "node0",
         );
         let t2 = parse_remote_telemetry(
-            "node1\n---AMDGPU---\nCARD_START\ncard=card2\npci_dev=0x1586\nbusy=78\nvram_total=536870912\nvram_used=430000000\ngtt_total=134299607040\ngtt_used=39000000000\ntemp_mc=58000\npower_uw=82000000\nfreq_hz=2380000000\npp_dpm_sclk=0: 600Mhz 1: 2380Mhz * 2: 2900Mhz\n---AMDPROC---\ngufo\n",
+            "node1\n---AMDGPU---\nCARD_START\ncard=card2\nrender=renderD128\npci_dev=0x1586\nbusy=78\nvram_total=536870912\nvram_used=430000000\ngtt_total=134299607040\ngtt_used=39000000000\ntemp_mc=58000\npower_uw=82000000\nfreq_hz=2380000000\npp_dpm_sclk=0: 600Mhz 1: 2380Mhz * 2: 2900Mhz\n---AMDPROC---\nrenderD128\n",
             "node1",
         );
         let merged = merge_remote_topologies(vec![("node0", t1), ("node1", t2)]).unwrap();
