@@ -140,10 +140,10 @@ Standard LLM benchmark scripts often get fooled by silent prefix-cache hits, col
 
 | Target Type | Mode Badge | How It Works |
 | :--- | :--- | :--- |
-| **Local Flare** (`127.0.0.1` / same host) | `[local-nvml]` | Queries `libnvidia-ml.so.1` directly via `libloading` with per-PID compute-process GPU attribution and `/proc/meminfo` unified-memory support (GB10 / DGX Spark). |
-| **Remote Standalone Flare** (LAN mDNS or `--url`) | `[ssh-nvml]` | Automatically probes SSH (`BatchMode=yes`, `ConnectTimeout=2`, OpenSSH `ControlMaster` multiplexing) using mDNS short hostname (matching `~/.ssh/config`) then host/IP, running `nvidia-smi` in a single ~20ms roundtrip per poll. |
+| **Local Server** (`127.0.0.1` / same host) | `[local-nvml]` · `[local-amd]` · `[local-hybrid]` | Queries `libnvidia-ml.so.1` via `libloading` and/or Linux `amdgpu` sysfs (`/sys/class/drm/card*/device`) with per-PID attribution and `/proc/meminfo` unified-memory support (GB10 / DGX Spark, Strix Halo APUs) — no `rocm-smi`/`amd-smi` required. |
+| **Remote Standalone** (LAN mDNS or `--url`) | `[ssh-nvml]` · `[ssh-amd]` · `[ssh-hybrid]` | Automatically probes SSH (`BatchMode=yes`, `ConnectTimeout=2`, OpenSSH `ControlMaster` multiplexing) using mDNS short hostname (matching `~/.ssh/config`) then host/IP, running `nvidia-smi` + `amdgpu` sysfs in a single POSIX `sh` roundtrip per poll. |
 | **Orbit Cluster** (`~/.config/flare/orbit.toml`) | `[orbit]` | Queries the Orbit v6 encrypted controller for multi-host topology and exact `group → rank → GPU` telemetry. |
-| **Remote HTTP-only** (no SSH / no Orbit) | `[remote-http-only]` | Still displays full live Helios `/metrics` (KV pool, `steps/s`, `MTP%`, `tok/step`, weight bandwidth). |
+| **Remote HTTP-only** (no SSH / no Orbit) | `[remote-http-only]` | Still displays full live engine `/metrics` (KV pool/usage, `steps/s`, `MTP%`, `tok/step`). |
 
 Customize SSH telemetry anytime:
 
@@ -151,12 +151,23 @@ Customize SSH telemetry anytime:
 # Override SSH host or ~/.ssh/config alias for a remote server
 astrolabe --url http://192.168.1.42:8000 --ssh-host titan
 
+# Poll multiple remote hosts concurrently (comma-separated)
+astrolabe --url http://node0:8080 --ssh-host node0,node1
+
 # Apply a specific SSH username when auto-probing discovered LAN hosts
 astrolabe --ssh-user ubuntu
 
 # Disable automatic SSH probing
 astrolabe --no-ssh-telemetry
 ```
+
+### Other Supported Engines (`llama.cpp` & `gufo`)
+
+Astrolabe is built primarily for Hyperflare/Helios, but also detects and benchmarks **`llama.cpp`** (`llama-server`) and **`gufo`** (`gufo serve`) out of the box:
+
+- **Auto-discovery & Detection**: Discovers local `llama-server` and `gufo serve` processes and identifies the engine from `/v1/models`, `/props` (`n_ctx`, `total_slots`, default temperature, vision modality), and Prometheus `/metrics` (`llamacpp:*` / `gufo_*`). Probes `/ready` first so `gufo` stays gated until model weights finish loading.
+- **Token Calibration & Thinking Controls**: Falls back to `POST /tokenize` when `/v1/messages/count_tokens` is unavailable, and maps thinking controls to engine-appropriate fields (`reasoning_budget_tokens` and `chat_template_kwargs.enable_thinking`).
+- **Optional Endpoint Handling**: Gracefully skips unsupported optional APIs (`/v1/messages`, `count_tokens`, `/v1/responses`) on `llama.cpp` smoke runs when they return `404`/`405`/`501`, and rewrites Anthropic events to OpenAI Chat Completions in mixed-traffic runs.
 
 ---
 
