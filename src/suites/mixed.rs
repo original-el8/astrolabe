@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use crate::cli::Profile;
 use crate::client::{AnthropicRequest, ChatRequest, CompletionRequest, FlareClient};
 use crate::models::{
-    ApiProtocol, DecodeDomain, HeliosMetricsDelta, MixedSuiteResult, MixedTraceEvent, ModelInfo,
-    RequestObservation, TraceMessage,
+    ApiProtocol, DecodeDomain, EngineKind, HeliosMetricsDelta, MixedSuiteResult, MixedTraceEvent,
+    ModelInfo, RequestObservation, TraceMessage,
 };
 use crate::prompts;
 use crate::stats;
@@ -328,11 +328,42 @@ pub async fn run_mixed_suite(
         })
     };
 
+    let anthropic_supported = if matches!(model.engine, EngineKind::LlamaCpp | EngineKind::Unknown)
+        && events
+            .iter()
+            .any(|e| e.protocol == ApiProtocol::AnthropicMessages)
+    {
+        let probe = AnthropicRequest {
+            model: model.id.clone(),
+            messages: vec![json!({"role": "user", "content": "OK"})],
+            system: None,
+            max_tokens: 1,
+            temperature: None,
+            stream: false,
+            stop_sequences: None,
+            tools: None,
+        };
+        let obs = client.anthropic_messages(&probe, Some(cancel)).await;
+        let unsupported = !obs.ok && matches!(obs.http_status, 404 | 405 | 501);
+        if unsupported {
+            emit(SuiteEvent::Status(format!(
+                "Anthropic /v1/messages unsupported on {} — rewriting mixed Anthropic events to ChatCompletions.",
+                model.engine.label()
+            )));
+        }
+        !unsupported
+    } else {
+        true
+    };
+
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let mut handles = Vec::with_capacity(events.len());
 
     for ev in &events {
-        let ev = ev.clone();
+        let mut ev = ev.clone();
+        if !anthropic_supported && ev.protocol == ApiProtocol::AnthropicMessages {
+            ev.protocol = ApiProtocol::ChatCompletions;
+        }
         let c = client.clone();
         let model_id = model.id.clone();
         let sem = Arc::clone(&sem);

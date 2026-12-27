@@ -56,14 +56,20 @@ pub fn scan_local_flare_processes() -> Vec<LocalFlareProcess> {
             .unwrap_or("");
         let is_flare = matches!(
             exe_name,
-            "flare" | "flare-cli" | "helios" | "flare-helios" | "flare-server"
+            "flare"
+                | "flare-cli"
+                | "helios"
+                | "flare-helios"
+                | "flare-server"
+                | "llama-server"
+                | "gufo"
         ) || (exe_name.starts_with("flare")
             && !exe_name.contains("astrolabe"));
         if !is_flare {
             continue;
         }
 
-        // Ignore subcommands that are clearly not serving (e.g. `flare orbit dashboard`, `flare status`).
+        // Ignore subcommands that are clearly not serving (e.g. `flare orbit dashboard`, `gufo pull`).
         let cmdline = args.join(" ");
         if args.get(1).is_some_and(|sub| {
             matches!(
@@ -71,6 +77,9 @@ pub fn scan_local_flare_processes() -> Vec<LocalFlareProcess> {
                 "status" | "ls" | "dashboard" | "stop" | "pull" | "inspect" | "cache"
             )
         }) {
+            continue;
+        }
+        if exe_name == "gufo" && args.get(1).is_some_and(|sub| sub != "serve") {
             continue;
         }
 

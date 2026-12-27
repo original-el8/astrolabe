@@ -141,7 +141,29 @@ impl HeliosMetricsDelta {
     }
 }
 
-/// Server model metadata from `/v1/models`.
+/// Serving engine family detected from `/v1/models`, `/props`, and `/metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    #[default]
+    Flare,
+    LlamaCpp,
+    Gufo,
+    Unknown,
+}
+
+impl EngineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flare => "flare",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Gufo => "gufo",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Server model metadata from `/v1/models` (and optional `/props` / `/metrics` probes).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
@@ -161,6 +183,8 @@ pub struct ModelInfo {
     pub temperature_range: Option<(f64, f64)>,
     #[serde(default)]
     pub has_sampling_ranges: bool,
+    #[serde(default)]
+    pub engine: EngineKind,
 }
 
 /// Resolved effective sampling temperature after accounting for Helios `sampling_defaults`
@@ -246,6 +270,47 @@ impl EffectiveTemperature {
 impl ModelInfo {
     pub fn supports_vision(&self) -> bool {
         self.input_modalities.iter().any(|m| m == "image")
+    }
+
+    /// Injects engine-appropriate thinking/reasoning disable or token-budget fields into an
+    /// OpenAI `/v1/chat/completions` request `extra` map.
+    pub fn apply_thinking_controls(
+        &self,
+        extra: &mut serde_json::Map<String, serde_json::Value>,
+        no_thinking: bool,
+        thinking_budget: Option<u32>,
+    ) {
+        if no_thinking {
+            match self.engine {
+                EngineKind::Flare => {
+                    extra.insert("enable_thinking".into(), serde_json::json!(false));
+                    extra.insert("reasoning_effort".into(), serde_json::json!("none"));
+                }
+                EngineKind::LlamaCpp | EngineKind::Gufo | EngineKind::Unknown => {
+                    extra.insert("reasoning_effort".into(), serde_json::json!("none"));
+                    let kwargs = extra
+                        .entry("chat_template_kwargs")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(obj) = kwargs.as_object_mut() {
+                        obj.insert("enable_thinking".into(), serde_json::json!(false));
+                    } else {
+                        *kwargs = serde_json::json!({ "enable_thinking": false });
+                    }
+                }
+            }
+        } else if let Some(budget) = thinking_budget
+            && budget > 0
+        {
+            match self.engine {
+                EngineKind::Flare => {
+                    extra.insert("thinking_token_budget".into(), serde_json::json!(budget));
+                }
+                EngineKind::LlamaCpp | EngineKind::Gufo => {
+                    extra.insert("reasoning_budget_tokens".into(), serde_json::json!(budget));
+                }
+                EngineKind::Unknown => {}
+            }
+        }
     }
 
     /// Resolves what temperature Helios will actually run with given an optional client override.

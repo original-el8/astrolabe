@@ -995,6 +995,7 @@ fn draw_overview(frame: &mut Frame, area: Rect, app: &AppState) {
     if let Some(inst) = app.selected_instance() {
         if let Some(ref m) = inst.model {
             meta_lines.push(kv_line("Model", &m.id, GOLD));
+            meta_lines.push(kv_line("Engine", m.engine.label(), CYAN));
             if let Some(ml) = m.max_model_len {
                 meta_lines.push(kv_line("Max Context", &format!("{ml} tok"), TEXT));
             }
@@ -2035,6 +2036,21 @@ fn draw_topology(frame: &mut Frame, area: Rect, app: &AppState) {
         .or_else(|| app.selected_instance().and_then(|i| i.initial_metrics.as_ref()));
     let (ratio, label) = if let Some(m) = metrics
         && m.total_pages > 0
+        && m.page_tokens == 0
+    {
+        let used = m.total_pages.saturating_sub(m.free_pages);
+        let pct = (used as f64 / m.total_pages as f64).clamp(0.0, 1.0);
+        (
+            pct,
+            format!(
+                "KV Usage: {:.1}% | active={} pending={}",
+                pct * 100.0,
+                m.active,
+                m.pending
+            ),
+        )
+    } else if let Some(m) = metrics
+        && m.total_pages > 0
     {
         let used = m.total_pages.saturating_sub(m.free_pages);
         let pct = (used as f64 / m.total_pages as f64).clamp(0.0, 1.0);
@@ -2049,7 +2065,7 @@ fn draw_topology(frame: &mut Frame, area: Rect, app: &AppState) {
         (0.0, "KV Pool telemetry unavailable".into())
     };
     let gauge = Gauge::default()
-        .block(panel_block("Helios KV Cache & Scheduler"))
+        .block(panel_block("Engine KV Cache & Scheduler"))
         .gauge_style(Style::default().fg(CYAN).bg(BG))
         .ratio(ratio)
         .label(label);
@@ -3177,6 +3193,7 @@ mod screenshot_gen {
                 default_temperature: Some(1.0),
                 temperature_range: None,
                 has_sampling_ranges: true,
+                engine: crate::models::EngineKind::Flare,
             }),
             initial_metrics: Some(HeliosMetrics {
                 total_pages: 1024,
@@ -3227,6 +3244,7 @@ mod screenshot_gen {
                 default_temperature: Some(0.6),
                 temperature_range: Some((0.0, 2.0)),
                 has_sampling_ranges: true,
+                engine: crate::models::EngineKind::Flare,
             }),
             initial_metrics: Some(HeliosMetrics {
                 total_pages: 4096,

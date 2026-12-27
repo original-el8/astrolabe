@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hygiene;
 use crate::models::{
-    ApiProtocol, HeliosMetrics, ModelInfo, ObservedToolCall, RequestObservation,
+    ApiProtocol, EngineKind, HeliosMetrics, ModelInfo, ObservedToolCall, RequestObservation,
 };
 use crate::stats;
 
@@ -197,6 +197,22 @@ impl FlareClient {
     }
 
     pub async fn check_health(&self) -> Result<bool> {
+        // Probe `/ready` first: Gufo answers 200 on `/health` even while loading and gates
+        // readiness on `/ready` (returning 503 until weights are loaded).
+        let ready_url = format!("{}/ready", self.base_url);
+        let ready_resp = self
+            .http
+            .get(&ready_url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await?;
+        if ready_resp.status().is_success() {
+            return Ok(true);
+        }
+        if ready_resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(false);
+        }
+
         let url = format!("{}/health", self.base_url);
         let resp = self
             .http
@@ -212,15 +228,58 @@ impl FlareClient {
         let resp = self
             .http
             .get(&url)
-            .header(ACCEPT, "application/json")
+            .headers(self.auth_headers(false))
+            .header(ACCEPT, "application/json, text/plain")
             .timeout(Duration::from_secs(3))
             .send()
             .await?;
         if !resp.status().is_success() {
             bail!("GET /metrics returned HTTP {}", resp.status());
         }
-        let metrics: HeliosMetrics = resp.json().await?;
-        Ok(metrics)
+        let text = resp.text().await?;
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') {
+            Ok(serde_json::from_str::<HeliosMetrics>(trimmed)?)
+        } else if text.contains("llamacpp:") || text.contains("gufo_") {
+            parse_metrics_prometheus(&text)
+        } else {
+            bail!("unrecognized /metrics payload")
+        }
+    }
+
+    async fn fetch_metrics_has_gufo(&self) -> bool {
+        let url = format!("{}/metrics", self.base_url);
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .headers(self.auth_headers(false))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        resp.text().await.is_ok_and(|t| t.contains("gufo_"))
+    }
+
+    async fn fetch_props(&self) -> Option<PropsInfo> {
+        let url = format!("{}/props", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .headers(self.auth_headers(false))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        parse_props_json(&val)
     }
 
     pub async fn fetch_models(&self) -> Result<(Vec<ModelInfo>, Value)> {
@@ -238,51 +297,35 @@ impl FlareClient {
             bail!("GET /v1/models returned HTTP {status}: {body}");
         }
         let raw: Value = resp.json().await?;
-        let mut models = Vec::new();
-        for card in raw["data"].as_array().into_iter().flatten() {
-            let flare = &card["flare"];
-            let allow_logprobs = card["permission"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|p| p["allow_logprobs"].as_bool())
-                .unwrap_or(false)
-                || flare["max_top_logprobs"].as_u64().unwrap_or(0) > 0;
-            let input_modalities = flare["input_modalities"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_else(|| vec!["text".into()]);
-
-            let default_temperature = flare["sampling_defaults"]["temperature"].as_f64();
-            let has_sampling_ranges = flare.get("sampling_ranges").is_some_and(|v| v.is_object());
-            let temperature_range = flare["sampling_ranges"]["temperature"]
-                .as_object()
-                .and_then(|obj| Some((obj.get("min")?.as_f64()?, obj.get("max")?.as_f64()?)));
-
-            models.push(ModelInfo {
-                id: card["id"].as_str().unwrap_or_default().to_string(),
-                root: card["root"].as_str().map(str::to_owned),
-                max_model_len: card["max_model_len"].as_u64().map(|v| v as usize),
-                allow_logprobs,
-                max_top_logprobs: flare["max_top_logprobs"].as_u64().map(|v| v as usize),
-                max_concurrency: flare["max_concurrency"].as_u64().map(|v| v as usize),
-                prefill_chunk_size: flare["prefill_chunk_size"].as_u64().map(|v| v as usize),
-                default_max_tokens: flare["default_max_tokens"].as_u64().map(|v| v as usize),
-                thinking_token_budget: flare["thinking_token_budget"].as_u64().map(|v| v as u32),
-                input_modalities,
-                vocab_size: flare["vocab_size"].as_u64().map(|v| v as usize),
-                default_temperature,
-                temperature_range,
-                has_sampling_ranges,
-            });
-        }
+        let cards = raw["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let has_flare = cards.iter().any(|card| card["flare"].is_object());
+        let needs_props = !cards.is_empty() && !has_flare;
+        let props = if needs_props {
+            self.fetch_props().await
+        } else {
+            None
+        };
+        let has_gufo_card = cards
+            .iter()
+            .any(|card| card["gufo"].is_object() || card["owned_by"].as_str() == Some("gufo"));
+        let has_llamacpp_card = cards
+            .iter()
+            .any(|card| card["owned_by"].as_str() == Some("llamacpp"));
+        let has_gufo_metrics = if needs_props
+            && !has_gufo_card
+            && !has_llamacpp_card
+            && !props.as_ref().is_some_and(|p| p.is_gufo_hint)
+        {
+            self.fetch_metrics_has_gufo().await
+        } else {
+            false
+        };
+        let models = parse_models_response(&raw, props.as_ref(), has_gufo_metrics);
         Ok((models, raw))
     }
 
-    /// Calls Anthropic `POST /v1/messages/count_tokens` to get exact server-side token count.
+    /// Calls Anthropic `POST /v1/messages/count_tokens` to get exact server-side token count,
+    /// falling back to `POST /tokenize` for `llama.cpp` builds without `count_tokens`.
     pub async fn count_tokens(&self, model: &str, messages: &[Value]) -> Result<usize> {
         let url = format!("{}/v1/messages/count_tokens", self.base_url);
         let body = json!({
@@ -298,15 +341,52 @@ impl FlareClient {
             .send()
             .await?;
         let status = resp.status();
-        if !status.is_success() {
-            let txt = resp.text().await.unwrap_or_default();
-            bail!("count_tokens HTTP {status}: {txt}");
+        if status.is_success() {
+            let val: Value = resp.json().await?;
+            return val["input_tokens"]
+                .as_u64()
+                .map(|n| n as usize)
+                .ok_or_else(|| anyhow!("count_tokens response missing input_tokens: {val}"));
         }
-        let val: Value = resp.json().await?;
-        val["input_tokens"]
-            .as_u64()
-            .map(|n| n as usize)
-            .ok_or_else(|| anyhow!("count_tokens response missing input_tokens: {val}"))
+
+        if matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            let combined = messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tok_url = format!("{}/tokenize", self.base_url);
+            let tok_body = json!({
+                "content": combined,
+                "add_special": true,
+            });
+            let tok_resp = self
+                .http
+                .post(&tok_url)
+                .headers(self.auth_headers(false))
+                .json(&tok_body)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await?;
+            let tok_status = tok_resp.status();
+            if tok_status.is_success() {
+                let val: Value = tok_resp.json().await?;
+                if let Some(arr) = val["tokens"].as_array() {
+                    return Ok(arr.len());
+                }
+                bail!("tokenize response missing tokens array: {val}");
+            }
+            let tok_txt = tok_resp.text().await.unwrap_or_default();
+            bail!("count_tokens HTTP {status}; tokenize HTTP {tok_status}: {tok_txt}");
+        }
+
+        let txt = resp.text().await.unwrap_or_default();
+        bail!("count_tokens HTTP {status}: {txt}");
     }
 
     pub async fn chat_completions(
@@ -1136,9 +1216,459 @@ pub(crate) fn clamp_openai_seed(seed: u64) -> i64 {
     (seed & (i64::MAX as u64)) as i64
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PropsInfo {
+    pub n_ctx: Option<usize>,
+    pub total_slots: Option<usize>,
+    pub default_temperature: Option<f64>,
+    pub vision: bool,
+    pub is_gufo_hint: bool,
+}
+
+pub(crate) fn parse_props_json(val: &Value) -> Option<PropsInfo> {
+    if !val.is_object() {
+        return None;
+    }
+    let gen_settings = val.get("default_generation_settings");
+    let n_ctx = gen_settings
+        .and_then(|g| g["n_ctx"].as_u64())
+        .map(|v| v as usize)
+        .filter(|&v| v > 0);
+    let total_slots = val["total_slots"]
+        .as_u64()
+        .map(|v| v as usize)
+        .filter(|&v| v > 0);
+    let default_temperature = gen_settings.and_then(|g| g["params"]["temperature"].as_f64());
+    let vision = val["modalities"]["vision"].as_bool().unwrap_or(false);
+    let is_gufo_hint = val["build_info"]
+        .as_str()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("gufo"))
+        || val.get("max_prompt_tokens").is_some();
+    Some(PropsInfo {
+        n_ctx,
+        total_slots,
+        default_temperature,
+        vision,
+        is_gufo_hint,
+    })
+}
+
+/// Parses `llama.cpp` and `gufo` Prometheus text metrics into `HeliosMetrics`.
+pub(crate) fn parse_metrics_prometheus(text: &str) -> Result<HeliosMetrics> {
+    let mut found_any = false;
+    let mut prefill_tokens: u64 = 0;
+    let mut reused_tokens: u64 = 0;
+    let mut generated_tokens: u64 = 0;
+    let mut spec_drafts: u64 = 0;
+    let mut spec_draft_tokens: u64 = 0;
+    let mut spec_accepted_tokens: u64 = 0;
+    let mut n_decode_total: Option<u64> = None;
+    let mut active: u64 = 0;
+    let mut pending: u64 = 0;
+    let mut kv_ratio: Option<f64> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Split metric name from optional `{labels}` and sample value.
+        let (name, rest) = if let Some(brace_pos) = trimmed.find('{') {
+            let Some(end_brace) = trimmed[brace_pos..].find('}') else {
+                continue;
+            };
+            let after = trimmed[brace_pos + end_brace + 1..].trim();
+            (&trimmed[..brace_pos], after)
+        } else {
+            let mut parts = trimmed.split_whitespace();
+            let Some(n) = parts.next() else {
+                continue;
+            };
+            let Some(v) = parts.next() else {
+                continue;
+            };
+            (n, v)
+        };
+        let val_token = rest.split_whitespace().next().unwrap_or("");
+        let Ok(val) = val_token.parse::<f64>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        let val_u64 = val.max(0.0).round() as u64;
+
+        match name {
+            "llamacpp:prompt_tokens_total" => {
+                prefill_tokens = val_u64;
+                found_any = true;
+            }
+            "llamacpp:prompt_tokens_cached_total" => {
+                reused_tokens = val_u64;
+                found_any = true;
+            }
+            "llamacpp:tokens_predicted_total" => {
+                generated_tokens = val_u64;
+                found_any = true;
+            }
+            "llamacpp:spec_decode_num_drafts_total" => {
+                spec_drafts = val_u64;
+                found_any = true;
+            }
+            "llamacpp:spec_decode_num_draft_tokens_total" => {
+                spec_draft_tokens = val_u64;
+                found_any = true;
+            }
+            "llamacpp:spec_decode_num_accepted_tokens_total" => {
+                spec_accepted_tokens = val_u64;
+                found_any = true;
+            }
+            "llamacpp:n_decode_total" => {
+                n_decode_total = Some(val_u64);
+                found_any = true;
+            }
+            "llamacpp:requests_processing" => {
+                active = val_u64;
+                found_any = true;
+            }
+            "llamacpp:requests_deferred" => {
+                pending = val_u64;
+                found_any = true;
+            }
+            "llamacpp:kv_cache_usage_ratio" => {
+                kv_ratio = Some(val.clamp(0.0, 1.0));
+                found_any = true;
+            }
+            _ => {
+                if name.starts_with("gufo_") {
+                    found_any = true;
+                }
+            }
+        }
+    }
+
+    if !found_any {
+        bail!("no recognized llamacpp/gufo metrics found");
+    }
+
+    let verify_steps = match n_decode_total {
+        Some(n) => n,
+        None if spec_drafts > 0 => spec_drafts,
+        None => 0,
+    };
+    let (total_pages, free_pages) = match kv_ratio {
+        Some(r) => (1000u64, ((1.0 - r).clamp(0.0, 1.0) * 1000.0).round() as u64),
+        None => (0u64, 0u64),
+    };
+
+    Ok(HeliosMetrics {
+        prefill_tokens,
+        generated_tokens,
+        draft_steps: spec_drafts,
+        verify_steps,
+        verification_drafts: spec_draft_tokens,
+        verification_rounds: spec_drafts,
+        accepted_drafts: spec_accepted_tokens,
+        draft_rounds: spec_drafts,
+        active,
+        pending,
+        reused_tokens,
+        free_pages,
+        total_pages,
+        page_tokens: 0,
+        learned_drafter: spec_drafts > 0,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn parse_models_response(
+    raw: &Value,
+    props: Option<&PropsInfo>,
+    has_gufo_metrics: bool,
+) -> Vec<ModelInfo> {
+    let mut models = Vec::new();
+    for card in raw["data"].as_array().into_iter().flatten() {
+        if card["flare"].is_object() {
+            let flare = &card["flare"];
+            let allow_logprobs = card["permission"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|p| p["allow_logprobs"].as_bool())
+                .unwrap_or(false)
+                || flare["max_top_logprobs"].as_u64().unwrap_or(0) > 0;
+            let input_modalities = flare["input_modalities"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["text".into()]);
+
+            let default_temperature = flare["sampling_defaults"]["temperature"].as_f64();
+            let has_sampling_ranges = flare.get("sampling_ranges").is_some_and(|v| v.is_object());
+            let temperature_range = flare["sampling_ranges"]["temperature"]
+                .as_object()
+                .and_then(|obj| Some((obj.get("min")?.as_f64()?, obj.get("max")?.as_f64()?)));
+
+            models.push(ModelInfo {
+                id: card["id"].as_str().unwrap_or_default().to_string(),
+                root: card["root"].as_str().map(str::to_owned),
+                max_model_len: card["max_model_len"].as_u64().map(|v| v as usize),
+                allow_logprobs,
+                max_top_logprobs: flare["max_top_logprobs"].as_u64().map(|v| v as usize),
+                max_concurrency: flare["max_concurrency"].as_u64().map(|v| v as usize),
+                prefill_chunk_size: flare["prefill_chunk_size"].as_u64().map(|v| v as usize),
+                default_max_tokens: flare["default_max_tokens"].as_u64().map(|v| v as usize),
+                thinking_token_budget: flare["thinking_token_budget"].as_u64().map(|v| v as u32),
+                input_modalities,
+                vocab_size: flare["vocab_size"].as_u64().map(|v| v as usize),
+                default_temperature,
+                temperature_range,
+                has_sampling_ranges,
+                engine: EngineKind::Flare,
+            });
+            continue;
+        }
+
+        let is_gufo = card["gufo"].is_object()
+            || card["owned_by"].as_str() == Some("gufo")
+            || has_gufo_metrics
+            || props.is_some_and(|p| p.is_gufo_hint);
+        let is_llamacpp = card["owned_by"].as_str() == Some("llamacpp")
+            || card["meta"].is_object()
+            || props.is_some();
+        let engine = if is_gufo {
+            EngineKind::Gufo
+        } else if is_llamacpp {
+            EngineKind::LlamaCpp
+        } else {
+            EngineKind::Unknown
+        };
+
+        let input_modalities = card["architecture"]["input_modalities"]
+            .as_array()
+            .or_else(|| card["input_modalities"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                if props.is_some_and(|p| p.vision) {
+                    vec!["text".into(), "image".into()]
+                } else {
+                    vec!["text".into()]
+                }
+            });
+
+        let max_model_len = props
+            .and_then(|p| p.n_ctx)
+            .or_else(|| card["max_model_len"].as_u64().map(|v| v as usize))
+            .or_else(|| card["context_length"].as_u64().map(|v| v as usize))
+            .or_else(|| card["meta"]["n_ctx_train"].as_u64().map(|v| v as usize));
+        let max_concurrency = props.and_then(|p| p.total_slots);
+        let default_temperature = props.and_then(|p| p.default_temperature);
+        let allow_logprobs = matches!(engine, EngineKind::LlamaCpp | EngineKind::Gufo)
+            || card["permission"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|p| p["allow_logprobs"].as_bool())
+                .unwrap_or(false);
+
+        models.push(ModelInfo {
+            id: card["id"].as_str().unwrap_or_default().to_string(),
+            root: card["root"].as_str().map(str::to_owned),
+            max_model_len,
+            allow_logprobs,
+            max_top_logprobs: allow_logprobs.then_some(20),
+            max_concurrency,
+            prefill_chunk_size: None,
+            default_max_tokens: None,
+            thinking_token_budget: None,
+            input_modalities,
+            vocab_size: card["meta"]["n_vocab"].as_u64().map(|v| v as usize),
+            default_temperature,
+            temperature_range: None,
+            has_sampling_ranges: false,
+            engine,
+        });
+    }
+    models
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::HeliosMetricsDelta;
+
+    #[test]
+    fn parses_llamacpp_prometheus_metrics_and_deltas() {
+        let before = "\
+# HELP llamacpp:prompt_tokens_total Total prompt tokens
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 100
+llamacpp:prompt_tokens_cached_total 20
+llamacpp:tokens_predicted_total 50
+llamacpp:n_decode_total 15
+llamacpp:spec_decode_num_drafts_total 12
+llamacpp:spec_decode_num_draft_tokens_total 36
+llamacpp:spec_decode_num_accepted_tokens_total 24
+llamacpp:requests_processing 1
+llamacpp:requests_deferred 0
+llamacpp:kv_cache_usage_ratio 0.25
+";
+        let after = "\
+llamacpp:prompt_tokens_total 5100
+llamacpp:prompt_tokens_cached_total 20
+llamacpp:tokens_predicted_total 450
+llamacpp:n_decode_total 115
+llamacpp:spec_decode_num_drafts_total 112
+llamacpp:spec_decode_num_draft_tokens_total 336
+llamacpp:spec_decode_num_accepted_tokens_total 224
+llamacpp:requests_processing 0
+llamacpp:requests_deferred 0
+llamacpp:kv_cache_usage_ratio 0.10
+";
+        let m0 = parse_metrics_prometheus(before).unwrap();
+        let m1 = parse_metrics_prometheus(after).unwrap();
+        assert_eq!(m0.total_pages, 1000);
+        assert_eq!(m0.free_pages, 750);
+        assert_eq!(m0.page_tokens, 0);
+        assert!(m0.learned_drafter);
+
+        let delta = HeliosMetricsDelta::between(&m0, &m1, 10.0);
+        assert_eq!(delta.prefill_tokens, 5000);
+        assert_eq!(delta.reused_tokens, 0);
+        assert_eq!(delta.generated_tokens, 400);
+        assert_eq!(delta.verify_steps, 100);
+        assert!((delta.mtp_acceptance_rate.unwrap() - (200.0 / 300.0)).abs() < 1e-6);
+        assert!((delta.tokens_per_verify_step.unwrap() - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_gufo_prometheus_metrics_and_mtp_deltas() {
+        let before = "\
+# HELP gufo_device_lost_total Confirmed GPU context losses
+# TYPE gufo_device_lost_total counter
+gufo_device_lost_total 0
+llamacpp:prompt_tokens_total 0
+llamacpp:prompt_tokens_cached_total 0
+llamacpp:tokens_predicted_total 0
+llamacpp:spec_decode_num_drafts_total 0
+llamacpp:spec_decode_num_draft_tokens_total 0
+llamacpp:spec_decode_num_accepted_tokens_total 0
+llamacpp:requests_processing 0
+llamacpp:requests_deferred 0
+llamacpp:kv_cache_usage_ratio 0
+gufo_request_queue_seconds_bucket{le=\"0.001\"} 0
+gufo_request_queue_seconds_bucket{le=\"+Inf\"} 0
+";
+        let after = "\
+gufo_device_lost_total 0
+llamacpp:prompt_tokens_total 2048
+llamacpp:prompt_tokens_cached_total 512
+llamacpp:tokens_predicted_total 300
+llamacpp:spec_decode_num_drafts_total 100
+llamacpp:spec_decode_num_draft_tokens_total 300
+llamacpp:spec_decode_num_accepted_tokens_total 200
+llamacpp:requests_processing 0
+llamacpp:requests_deferred 0
+llamacpp:kv_cache_usage_ratio 0.5
+";
+        let m0 = parse_metrics_prometheus(before).unwrap();
+        let m1 = parse_metrics_prometheus(after).unwrap();
+        assert_eq!(m0.verify_steps, 0);
+        assert_eq!(m1.verify_steps, 100);
+        assert_eq!(m1.free_pages, 500);
+        let delta = HeliosMetricsDelta::between(&m0, &m1, 5.0);
+        assert_eq!(delta.prefill_tokens, 2048);
+        assert_eq!(delta.reused_tokens, 512);
+        assert!((delta.mtp_acceptance_rate.unwrap() - (200.0 / 300.0)).abs() < 1e-6);
+        assert!((delta.tokens_per_verify_step.unwrap() - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_llamacpp_and_gufo_models_and_props() {
+        let props_val = json!({
+            "total_slots": 3,
+            "default_generation_settings": {
+                "n_ctx": 262144,
+                "params": { "temperature": 0.7 }
+            },
+            "modalities": { "vision": true }
+        });
+        let props = parse_props_json(&props_val).unwrap();
+        assert_eq!(props.n_ctx, Some(262144));
+        assert_eq!(props.total_slots, Some(3));
+        assert!(props.vision);
+
+        let gufo_raw = json!({
+            "object": "list",
+            "data": [{
+                "id": "example-gufo-model",
+                "owned_by": "gufo",
+                "context_length": 262144,
+                "architecture": { "input_modalities": ["text", "image"] }
+            }]
+        });
+        let gufo_models = parse_models_response(&gufo_raw, Some(&props), true);
+        assert_eq!(gufo_models[0].engine, EngineKind::Gufo);
+        assert_eq!(gufo_models[0].max_model_len, Some(262144));
+        assert_eq!(gufo_models[0].max_concurrency, Some(3));
+        assert_eq!(gufo_models[0].default_temperature, Some(0.7));
+        assert!(gufo_models[0].supports_vision());
+        assert!(gufo_models[0].allow_logprobs);
+
+        let llama_raw = json!({
+            "object": "list",
+            "data": [{
+                "id": "example-llamacpp-model",
+                "owned_by": "llamacpp",
+                "meta": { "n_ctx_train": 262144, "n_vocab": 262208 }
+            }]
+        });
+        let llama_models = parse_models_response(&llama_raw, Some(&props), false);
+        assert_eq!(llama_models[0].engine, EngineKind::LlamaCpp);
+        assert_eq!(llama_models[0].max_model_len, Some(262144));
+        assert_eq!(llama_models[0].max_concurrency, Some(3));
+        assert_eq!(llama_models[0].vocab_size, Some(262208));
+        assert!(llama_models[0].supports_vision());
+    }
+
+    #[test]
+    fn applies_engine_specific_thinking_controls() {
+        let mk = |engine: EngineKind| ModelInfo {
+            id: "test".into(),
+            engine,
+            ..Default::default()
+        };
+
+        let mut e = serde_json::Map::new();
+        mk(EngineKind::Flare).apply_thinking_controls(&mut e, true, None);
+        assert_eq!(e["enable_thinking"], json!(false));
+        assert_eq!(e["reasoning_effort"], json!("none"));
+
+        let mut e = serde_json::Map::new();
+        mk(EngineKind::Flare).apply_thinking_controls(&mut e, false, Some(64));
+        assert_eq!(e["thinking_token_budget"], json!(64));
+
+        let mut e = serde_json::Map::new();
+        mk(EngineKind::LlamaCpp).apply_thinking_controls(&mut e, true, None);
+        assert_eq!(e["chat_template_kwargs"]["enable_thinking"], json!(false));
+        assert_eq!(e["reasoning_effort"], json!("none"));
+        assert!(e.get("enable_thinking").is_none());
+
+        let mut e = serde_json::Map::new();
+        mk(EngineKind::Gufo).apply_thinking_controls(&mut e, false, Some(64));
+        assert_eq!(e["reasoning_budget_tokens"], json!(64));
+        assert!(e.get("thinking_token_budget").is_none());
+
+        let mut e = serde_json::Map::new();
+        mk(EngineKind::Unknown).apply_thinking_controls(&mut e, false, Some(64));
+        assert!(e.is_empty());
+    }
 
     #[test]
     fn clamps_u64_seed_to_signed_64_bit_range() {

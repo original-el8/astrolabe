@@ -249,8 +249,10 @@ pub async fn run_all_suites(
             let mut probe = ChatRequest::simple(&model.id, "Reply OK.", 48);
             probe.stream = false;
             let mut extra = serde_json::Map::new();
-            extra.insert("thinking_token_budget".into(), serde_json::json!(32));
-            probe.extra = Some(extra);
+            model.apply_thinking_controls(&mut extra, false, Some(32));
+            if !extra.is_empty() {
+                probe.extra = Some(extra);
+            }
             let probe_obs = client.chat_completions(&probe, Some(&cancel)).await;
             if probe_obs.ok {
                 effective_thinking_budget = Some(64);

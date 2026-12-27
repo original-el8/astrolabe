@@ -754,8 +754,10 @@ mod integration_tests {
             ..Default::default()
         };
         let discovered = discover_instances(&opts).await;
-        assert_eq!(discovered.len(), 1);
-        let inst = &discovered[0];
+        let inst = discovered
+            .iter()
+            .find(|i| i.base_url == base_url)
+            .expect("mock helios server should be discovered");
         assert!(inst.healthy);
         assert_eq!(inst.model.as_ref().unwrap().id, "mock-flare-model");
 

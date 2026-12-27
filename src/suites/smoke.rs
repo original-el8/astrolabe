@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{AnthropicRequest, ChatRequest, CompletionRequest, FlareClient, ResponsesRequest};
 use crate::models::{
-    ApiProtocol, HeliosMetricsDelta, ModelInfo, SmokeCheckResult, SmokeSuiteResult,
+    ApiProtocol, EngineKind, HeliosMetricsDelta, ModelInfo, SmokeCheckResult, SmokeSuiteResult,
 };
 use crate::prompts;
 use crate::suites::SuiteEvent;
@@ -138,7 +138,10 @@ pub async fn run_smoke_suite(
         };
         let obs = client.anthropic_messages(&req, Some(cancel)).await;
         let passed = obs.ok && obs.hygiene.is_clean() && obs.malformed_sse_chunks == 0;
-        let detail = if passed {
+        let skip = !passed && should_skip_optional_status(model, obs.http_status);
+        let detail = if skip {
+            format!("not supported by {}", model.engine.label())
+        } else if passed {
             format!(
                 "in={} out={} ttft={} preview={:?}",
                 obs.prompt_tokens.unwrap_or(0),
@@ -159,8 +162,8 @@ pub async fn run_smoke_suite(
                     if stream { "stream" } else { "non-stream" }
                 ),
                 protocol: Some(ApiProtocol::AnthropicMessages),
-                passed,
-                skipped: false,
+                passed: passed || skip,
+                skipped: skip,
                 soft_warning: false,
                 latency_ms: obs.total_ms,
                 detail,
@@ -177,10 +180,17 @@ pub async fn run_smoke_suite(
             )
             .await;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (passed, detail) = match ct_res {
-            Ok(n) if n > 0 => (true, format!("input_tokens={n}")),
-            Ok(n) => (false, format!("unexpected token count {n}")),
-            Err(e) => (false, e.to_string()),
+        let (passed, skipped, detail) = match ct_res {
+            Ok(n) if n > 0 => (true, false, format!("input_tokens={n}")),
+            Ok(n) => (false, false, format!("unexpected token count {n}")),
+            Err(e) => {
+                let msg = e.to_string();
+                if should_skip_optional_error(model, &msg) {
+                    (true, true, format!("not supported by {}", model.engine.label()))
+                } else {
+                    (false, false, msg)
+                }
+            }
         };
         push(
             &mut checks,
@@ -188,7 +198,7 @@ pub async fn run_smoke_suite(
                 name: "Anthropic count_tokens".into(),
                 protocol: Some(ApiProtocol::AnthropicMessages),
                 passed,
-                skipped: false,
+                skipped,
                 soft_warning: false,
                 latency_ms: ms,
                 detail,
@@ -207,16 +217,19 @@ pub async fn run_smoke_suite(
         };
         let obs = client.responses(&req, Some(cancel)).await;
         let passed = obs.ok && obs.hygiene.is_clean();
+        let skip = !passed && should_skip_optional_status(model, obs.http_status);
         push(
             &mut checks,
             SmokeCheckResult {
                 name: "Responses API (stream)".into(),
                 protocol: Some(ApiProtocol::Responses),
-                passed,
-                skipped: false,
+                passed: passed || skip,
+                skipped: skip,
                 soft_warning: false,
                 latency_ms: obs.total_ms,
-                detail: if passed {
+                detail: if skip {
+                    format!("not supported by {}", model.engine.label())
+                } else if passed {
                     format!("ttft={} preview={:?}", fmt_opt_ms(obs.ttft_ms), obs.text_preview)
                 } else {
                     obs.error.unwrap_or_else(|| obs.hygiene.notes.join("; "))
@@ -340,19 +353,27 @@ pub async fn run_smoke_suite(
         };
         let obs = client.anthropic_messages(&req, Some(cancel)).await;
         let called = obs.ok && obs.tool_calls_seen > 0;
-        let (passed, soft_warning, detail) = if called {
-            (true, false, format!("tool_use blocks={}", obs.tool_calls_seen))
+        let (passed, skipped, soft_warning, detail) = if called {
+            (true, false, false, format!("tool_use blocks={}", obs.tool_calls_seen))
         } else if obs.ok {
             (
                 true,
+                false,
                 true,
                 format!(
                     "HTTP 200 without tool_use (model-dependent): {:?}",
                     obs.text_preview
                 ),
             )
+        } else if should_skip_optional_status(model, obs.http_status) {
+            (
+                true,
+                true,
+                false,
+                format!("not supported by {}", model.engine.label()),
+            )
         } else {
-            (false, false, obs.error.unwrap_or_default())
+            (false, false, false, obs.error.unwrap_or_default())
         };
         push(
             &mut checks,
@@ -360,7 +381,7 @@ pub async fn run_smoke_suite(
                 name: "Tool Call (Anthropic)".into(),
                 protocol: Some(ApiProtocol::AnthropicMessages),
                 passed,
-                skipped: false,
+                skipped,
                 soft_warning,
                 latency_ms: obs.total_ms,
                 detail,
@@ -517,6 +538,19 @@ pub async fn run_smoke_suite(
         let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
 
         let (pages_ok, page_note) = match (m_before, m_after) {
+            (Some(b), Some(a)) if a.total_pages > 0 && a.page_tokens == 0 => {
+                let used_pct = (a.total_pages.saturating_sub(a.free_pages) as f64
+                    / a.total_pages as f64)
+                    * 100.0;
+                let ok = a.active == 0 && a.free_pages > 0;
+                (
+                    ok,
+                    format!(
+                        "active:{}->{} kv_used:{used_pct:.1}%",
+                        b.active, a.active
+                    ),
+                )
+            }
             (Some(b), Some(a)) if a.total_pages > 0 => {
                 let accounted_after = a.free_pages + a.cached_pages;
                 let ok = a.active == 0 && accounted_after <= a.total_pages && a.free_pages > 0;
@@ -528,6 +562,10 @@ pub async fn run_smoke_suite(
                     ),
                 )
             }
+            (Some(b), Some(a)) => (
+                a.active == 0,
+                format!("active:{}->{} (no KV pool telemetry)", b.active, a.active),
+            ),
             _ => (true, "metrics unavailable; health ok".into()),
         };
 
@@ -615,6 +653,23 @@ pub async fn run_smoke_suite(
         checks,
         metrics_delta,
     }
+}
+
+fn should_skip_optional_status(model: &ModelInfo, status: u16) -> bool {
+    !matches!(model.engine, EngineKind::Flare | EngineKind::Gufo)
+        && matches!(status, 404 | 405 | 501)
+}
+
+fn should_skip_optional_error(model: &ModelInfo, err: &str) -> bool {
+    if matches!(model.engine, EngineKind::Flare | EngineKind::Gufo) {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 404")
+        || lower.contains("http 405")
+        || lower.contains("http 501")
+        || lower.contains("not implemented")
+        || lower.contains("not found")
 }
 
 fn fmt_opt_ms(v: Option<f64>) -> String {

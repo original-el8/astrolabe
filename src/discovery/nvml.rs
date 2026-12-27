@@ -318,7 +318,11 @@ fn proc_cmdline_is_flare(pid: u32) -> bool {
         return false;
     };
     let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-    (lower.contains("flare") || lower.contains("helios")) && !lower.contains("astrolabe")
+    (lower.contains("flare")
+        || lower.contains("helios")
+        || lower.contains("llama-server")
+        || lower.contains("gufo"))
+        && !lower.contains("astrolabe")
 }
 
 fn parse_device_filter(raw: Option<&str>) -> HashSet<String> {
