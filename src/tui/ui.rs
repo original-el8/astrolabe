@@ -960,8 +960,8 @@ fn draw_overview(frame: &mut Frame, area: Rect, app: &AppState) {
                     Span::raw("")
                 };
                 let mode_icon = match inst.topology.mode.as_str() {
-                    "local-nvml" => "🖥 ",
-                    "ssh-nvml" => "🌐 ",
+                    "local-nvml" | "local-amd" | "local-hybrid" => "🖥 ",
+                    "ssh-nvml" | "ssh-amd" | "ssh-hybrid" => "🌐 ",
                     "orbit" => "🛰 ",
                     _ => "☁ ",
                 };

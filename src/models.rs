@@ -421,7 +421,8 @@ pub struct HostTopology {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClusterTopology {
-    pub mode: String, // "orbit", "local-nvml", "remote-http-only"
+    /// "orbit", "local-nvml", "local-amd", "local-hybrid", "ssh-nvml", "ssh-amd", "ssh-hybrid", "remote-http-only"
+    pub mode: String,
     pub cluster_name: Option<String>,
     pub group_name: Option<String>,
     pub group_id: Option<String>,

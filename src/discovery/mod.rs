@@ -1,3 +1,4 @@
+pub mod amd;
 pub mod local;
 pub mod mdns;
 pub mod nvml;
@@ -312,41 +313,12 @@ async fn resolve_topology(
     }
 
     if is_local {
-        let topo = match nvml::sample_local_gpus(
+        let topo = sample_local_topology(
             hostname,
             cand.local_pid,
             cand.local_cuda_visible_devices.as_deref(),
             cand.local_gpus_arg.as_deref(),
-        ) {
-            Ok(gpus) => ClusterTopology {
-                mode: "local-nvml".into(),
-                cluster_name: None,
-                group_name: None,
-                group_id: None,
-                hosts: vec![HostTopology {
-                    host: hostname.to_string(),
-                    address: Some("127.0.0.1".into()),
-                    source: "local-nvml".into(),
-                    reachable: true,
-                    error: None,
-                    gpus,
-                }],
-            },
-            Err(err) => ClusterTopology {
-                mode: "local-no-nvml".into(),
-                cluster_name: None,
-                group_name: None,
-                group_id: None,
-                hosts: vec![HostTopology {
-                    host: hostname.to_string(),
-                    address: Some("127.0.0.1".into()),
-                    source: "local-nvml".into(),
-                    reachable: false,
-                    error: Some(err),
-                    gpus: Vec::new(),
-                }],
-            },
-        };
+        );
         return (topo, None);
     }
 
@@ -357,9 +329,14 @@ async fn resolve_topology(
             opts.ssh_host.as_deref(),
             opts.ssh_user.as_deref(),
         );
+        let timeout_secs = if targets.iter().any(|t| t.contains(',')) {
+            8
+        } else {
+            6
+        };
         if !targets.is_empty()
             && let Ok(Ok(Some((winning, topo)))) = tokio::time::timeout(
-                Duration::from_secs(4),
+                Duration::from_secs(timeout_secs),
                 tokio::task::spawn_blocking(move || ssh::probe_remote_topology(&targets)),
             )
             .await
@@ -513,7 +490,107 @@ pub fn read_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_string())
 }
 
-/// Background hardware telemetry sampler supporting both Orbit (multi-host) and local NVML.
+/// Reads `MemTotal` and `MemAvailable` from `/proc/meminfo` in bytes.
+pub(crate) fn read_host_meminfo() -> (u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = parse_kib_bytes(rest);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = parse_kib_bytes(rest);
+        }
+    }
+    (total, avail)
+}
+
+fn parse_kib_bytes(s: &str) -> u64 {
+    s.split_whitespace()
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|kib| kib.saturating_mul(1024))
+        .unwrap_or(0)
+}
+
+/// Samples local NVIDIA GPUs (NVML) and local AMD GPUs/APUs (`amdgpu` sysfs).
+pub fn sample_local_topology(
+    hostname: &str,
+    target_pid: Option<u32>,
+    cuda_visible_devices: Option<&str>,
+    gpus_arg: Option<&str>,
+) -> ClusterTopology {
+    let nv_res = nvml::sample_local_gpus(hostname, target_pid, cuda_visible_devices, gpus_arg);
+    let mut gpus = Vec::new();
+    let mut has_nvml = false;
+    let mut nv_err = None;
+    match nv_res {
+        Ok(nv_gpus) => {
+            has_nvml = !nv_gpus.is_empty();
+            gpus.extend(nv_gpus);
+        }
+        Err(e) => nv_err = Some(e),
+    }
+
+    let amd_res = amd::sample_local_amd_gpus(hostname, target_pid, gpus.len() as u32, has_nvml);
+    let mut has_amd = false;
+    let mut amd_err = None;
+    match amd_res {
+        Ok(amd_gpus) => {
+            has_amd = !amd_gpus.is_empty();
+            gpus.extend(amd_gpus);
+        }
+        Err(e) => amd_err = Some(e),
+    }
+
+    if gpus.is_empty() {
+        let err = match (nv_err, amd_err) {
+            (Some(a), Some(b)) => format!("{a}; {b}"),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => "no local NVIDIA or AMD GPUs found".into(),
+        };
+        return ClusterTopology {
+            mode: "local-no-nvml".into(),
+            cluster_name: None,
+            group_name: None,
+            group_id: None,
+            hosts: vec![HostTopology {
+                host: hostname.to_string(),
+                address: Some("127.0.0.1".into()),
+                source: "local-nvml".into(),
+                reachable: false,
+                error: Some(err),
+                gpus: Vec::new(),
+            }],
+        };
+    }
+
+    let mode = match (has_nvml, has_amd) {
+        (true, true) => "local-hybrid",
+        (false, true) => "local-amd",
+        _ => "local-nvml",
+    };
+
+    ClusterTopology {
+        mode: mode.into(),
+        cluster_name: None,
+        group_name: None,
+        group_id: None,
+        hosts: vec![HostTopology {
+            host: hostname.to_string(),
+            address: Some("127.0.0.1".into()),
+            source: mode.into(),
+            reachable: true,
+            error: None,
+            gpus,
+        }],
+    }
+}
+
+/// Background hardware telemetry sampler supporting Orbit, local NVML/AMD, and SSH NVML/AMD.
 pub struct TelemetrySampler {
     samples: Arc<Mutex<Vec<ClusterTopology>>>,
     cancel: CancellationToken,
@@ -554,28 +631,14 @@ impl TelemetrySampler {
                         let topo_opt = if let Some(ref oc) = orbit_client {
                             let oc2 = oc.clone();
                             tokio::task::spawn_blocking(move || oc2.poll_topology()).await.ok()
-                        } else if mode == "local-nvml" {
+                        } else if mode.starts_with("local-") && mode != "local-no-nvml" {
                             let h = hostname.clone();
                             let cv = cuda_vis.clone();
                             tokio::task::spawn_blocking(move || {
-                                nvml::sample_local_gpus(&h, local_pid, cv.as_deref(), None).ok().map(|gpus| {
-                                    ClusterTopology {
-                                        mode: "local-nvml".into(),
-                                        cluster_name: None,
-                                        group_name: None,
-                                        group_id: None,
-                                        hosts: vec![HostTopology {
-                                            host: h,
-                                            address: Some("127.0.0.1".into()),
-                                            source: "local-nvml".into(),
-                                            reachable: true,
-                                            error: None,
-                                            gpus,
-                                        }],
-                                    }
-                                })
+                                let topo = sample_local_topology(&h, local_pid, cv.as_deref(), None);
+                                (topo.mode != "local-no-nvml").then_some(topo)
                             }).await.ok().flatten()
-                        } else if mode == "ssh-nvml"
+                        } else if mode.starts_with("ssh-")
                             && let Some(ref target) = ssh_target
                         {
                             let t = target.clone();

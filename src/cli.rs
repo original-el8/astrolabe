@@ -34,15 +34,16 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub group: Option<String>,
 
-    /// Explicit SSH destination (e.g. `user@host` or `~/.ssh/config` alias) for remote GPU telemetry.
+    /// Explicit SSH destination(s) for remote GPU telemetry (e.g. `user@host`, `~/.ssh/config`
+    /// alias, or comma-separated multi-host list like `node0,node1`).
     #[arg(long, global = true)]
     pub ssh_host: Option<String>,
 
-    /// Optional SSH username applied when auto-probing remote Flare hosts for GPU telemetry.
+    /// Optional SSH username applied when auto-probing remote hosts for GPU telemetry.
     #[arg(long, global = true)]
     pub ssh_user: Option<String>,
 
-    /// Disable automatic SSH `nvidia-smi` GPU telemetry probing for remote standalone Flare hosts.
+    /// Disable automatic SSH GPU telemetry probing (`nvidia-smi` / `amdgpu` sysfs) for remote hosts.
     #[arg(long, default_value_t = false, global = true)]
     pub no_ssh_telemetry: bool,
 

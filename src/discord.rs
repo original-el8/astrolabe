@@ -928,7 +928,11 @@ fn summarize_hardware(topo: &ClusterTopology, telemetry: Option<&TelemetrySummar
             hs.len()
         };
         let host_suffix = if host_count > 1 {
-            format!(" across {host_count} hosts (Orbit)")
+            if topo.mode == "orbit" {
+                format!(" across {host_count} hosts (Orbit)")
+            } else {
+                format!(" across {host_count} hosts")
+            }
         } else {
             String::new()
         };
