@@ -330,7 +330,7 @@ impl FlareClient {
             obj.insert("stream_options".into(), json!({"include_usage": true}));
         }
         if let Some(seed) = req.seed {
-            obj.insert("seed".into(), json!(seed));
+            obj.insert("seed".into(), json!(clamp_openai_seed(seed)));
         }
         if let Some(ref stop) = req.stop {
             obj.insert("stop".into(), json!(stop));
@@ -384,7 +384,7 @@ impl FlareClient {
             obj.insert("stream_options".into(), json!({"include_usage": true}));
         }
         if let Some(seed) = req.seed {
-            obj.insert("seed".into(), json!(seed));
+            obj.insert("seed".into(), json!(clamp_openai_seed(seed)));
         }
         if let Some(ref stop) = req.stop {
             obj.insert("stop".into(), json!(stop));
@@ -1130,4 +1130,21 @@ fn truncate(s: &str, max_chars: usize) -> String {
         out.push_str("...");
     }
     out
+}
+
+pub(crate) fn clamp_openai_seed(seed: u64) -> i64 {
+    (seed & (i64::MAX as u64)) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_u64_seed_to_signed_64_bit_range() {
+        assert_eq!(clamp_openai_seed(42), 42);
+        assert_eq!(clamp_openai_seed(i64::MAX as u64), i64::MAX);
+        assert_eq!(clamp_openai_seed(u64::MAX), i64::MAX);
+        assert_eq!(clamp_openai_seed(0x8000_0000_0000_0005), 5);
+    }
 }
