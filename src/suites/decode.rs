@@ -120,15 +120,15 @@ async fn warmup_decode_engine(
         let mut handles = Vec::with_capacity(prime_c);
         for slot in 0..prime_c {
             let c = client.clone();
-            let model_id = model.id.clone();
             let bar = Arc::clone(&barrier);
             let tok = cancel.clone();
             let prompt = format!(
                 "[warmup:{run_nonce:016x}:pool:{slot}] Count upward from 1 to 60 separated by commas with no commentary."
             );
+            let model_info = model.clone();
             handles.push(tokio::spawn(async move {
                 bar.wait().await;
-                let req = build_decode_request(model_id, prompt, 24, opts, Some(slot as u64));
+                let req = build_decode_request(&model_info, prompt, 24, opts, Some(slot as u64));
                 let _ = c.chat_completions(&req, Some(&tok)).await;
             }));
         }
@@ -147,7 +147,7 @@ async fn warmup_decode_engine(
         let prompt = format!(
             "[warmup:{run_nonce:016x}:c1] Count upward from 1 to 150 separated by commas with no extra commentary."
         );
-        let req = build_decode_request(model.id.clone(), prompt, 96, opts, Some(0));
+        let req = build_decode_request(model, prompt, 96, opts, Some(0));
         let _ = client.chat_completions(&req, Some(cancel)).await;
     }
 
@@ -157,23 +157,18 @@ async fn warmup_decode_engine(
 }
 
 fn build_decode_request(
-    model_id: String,
+    model: &ModelInfo,
     prompt: String,
     max_tokens: usize,
     opts: DecodeOptions,
     seed: Option<u64>,
 ) -> ChatRequest {
-    let mut req = ChatRequest::simple(model_id, prompt, max_tokens);
+    let mut req = ChatRequest::simple(model.id.clone(), prompt, max_tokens);
     req.temperature = opts.temperature;
     req.seed = seed;
     req.stream = true;
     let mut extra = serde_json::Map::new();
-    if opts.no_thinking {
-        extra.insert("enable_thinking".into(), serde_json::json!(false));
-        extra.insert("reasoning_effort".into(), serde_json::json!("none"));
-    } else if let Some(budget) = opts.thinking_budget {
-        extra.insert("thinking_token_budget".into(), serde_json::json!(budget));
-    }
+    model.apply_thinking_controls(&mut extra, opts.no_thinking, opts.thinking_budget);
     if !extra.is_empty() {
         req.extra = Some(extra);
     }
@@ -239,7 +234,6 @@ async fn run_decode_cell(
     let mut handles = Vec::with_capacity(concurrency);
     for slot in 0..concurrency {
         let c = client.clone();
-        let model_id = model.id.clone();
         let bar = Arc::clone(&barrier);
         let tok = cancel.clone();
         let prompt = prompts::decode_prompt(domain, seed, run_nonce, slot, target_decode_tokens);
@@ -248,10 +242,11 @@ async fn run_decode_cell(
             .wrapping_add((concurrency as u64) * 131)
             .wrapping_add(slot as u64);
 
+        let model_info = model.clone();
         handles.push(tokio::spawn(async move {
             bar.wait().await;
             let req = build_decode_request(
-                model_id,
+                &model_info,
                 prompt,
                 target_decode_tokens,
                 opts,

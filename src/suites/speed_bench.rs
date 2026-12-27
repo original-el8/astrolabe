@@ -257,7 +257,7 @@ async fn run_qualitative_track(
                 Err(_) => break,
             };
             let c = client.clone();
-            let model_id = model.id.clone();
+            let model_info = model.clone();
             let seed = cfg.seed.wrapping_add(((cat_idx as u64) << 16) + i as u64);
             let temp = cfg.temperature;
             let no_thinking = cfg.no_thinking;
@@ -266,7 +266,7 @@ async fn run_qualitative_track(
             handles.push(tokio::spawn(async move {
                 let res = execute_multiturn_record(
                     &c,
-                    &model_id,
+                    &model_info,
                     &rec,
                     max_tokens_per_turn,
                     temp,
@@ -505,7 +505,7 @@ async fn run_throughput_track(
                     };
                     let rec = records[i % records.len()].clone();
                     let c = client.clone();
-                    let model_id = model.id.clone();
+                    let model_info = model.clone();
                     let seed = cfg.seed.wrapping_add((isl_tokens as u64) + (conc as u64 * 997) + i as u64);
                     let temp = cfg.temperature;
                     let no_thinking = cfg.no_thinking;
@@ -515,7 +515,7 @@ async fn run_throughput_track(
                         // Throughput split prompts are single-turn (use turn 0)
                         let turn0 = rec.turns.into_iter().next().unwrap_or_default();
                         let req = build_turn_request(
-                            &model_id,
+                            &model_info,
                             vec![json!({"role": "user", "content": turn0})],
                             max_tokens_per_turn,
                             temp,
@@ -632,7 +632,7 @@ async fn run_throughput_track(
 #[allow(clippy::too_many_arguments)]
 async fn execute_multiturn_record(
     client: &FlareClient,
-    model_id: &str,
+    model: &ModelInfo,
     rec: &SpeedBenchRecord,
     max_tokens_per_turn: usize,
     temperature: Option<f64>,
@@ -650,7 +650,7 @@ async fn execute_multiturn_record(
         }
         messages.push(json!({"role": "user", "content": user_turn}));
         let req = build_turn_request(
-            model_id,
+            model,
             messages.clone(),
             max_tokens_per_turn,
             temperature,
@@ -671,7 +671,7 @@ async fn execute_multiturn_record(
 }
 
 fn build_turn_request(
-    model_id: &str,
+    model: &ModelInfo,
     messages: Vec<serde_json::Value>,
     max_tokens: usize,
     temperature: Option<f64>,
@@ -680,14 +680,9 @@ fn build_turn_request(
     explicit_thinking_budget: Option<u32>,
 ) -> ChatRequest {
     let mut extra = serde_json::Map::new();
-    if no_thinking {
-        extra.insert("enable_thinking".into(), json!(false));
-        extra.insert("reasoning_effort".into(), json!("none"));
-    } else if let Some(budget) = explicit_thinking_budget {
-        extra.insert("thinking_token_budget".into(), json!(budget));
-    }
+    model.apply_thinking_controls(&mut extra, no_thinking, explicit_thinking_budget);
     ChatRequest {
-        model: model_id.to_string(),
+        model: model.id.clone(),
         messages,
         max_tokens: Some(max_tokens),
         temperature,

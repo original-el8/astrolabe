@@ -84,14 +84,7 @@ pub async fn run_tetris_suite(
     req.stream = true;
 
     let mut extra = serde_json::Map::new();
-    if opts.no_thinking {
-        extra.insert("enable_thinking".into(), serde_json::json!(false));
-        extra.insert("reasoning_effort".into(), serde_json::json!("none"));
-    } else if let Some(budget) = opts.explicit_thinking_budget
-        && budget > 0
-    {
-        extra.insert("thinking_token_budget".into(), serde_json::json!(budget));
-    }
+    model.apply_thinking_controls(&mut extra, opts.no_thinking, opts.explicit_thinking_budget);
     if !extra.is_empty() {
         req.extra = Some(extra);
     }

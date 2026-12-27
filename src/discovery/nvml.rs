@@ -67,7 +67,7 @@ pub fn sample_local_gpus(
     gpus_arg: Option<&str>,
 ) -> Result<Vec<GpuTelemetry>, String> {
     let lib = nvml()?;
-    let (host_mem_total, host_mem_avail) = read_host_meminfo();
+    let (host_mem_total, host_mem_avail) = crate::discovery::read_host_meminfo();
 
     unsafe {
         let get_count = lib
@@ -304,8 +304,6 @@ pub fn sample_local_gpus(
                         gpu.used_by_flare = true;
                     }
                 }
-            } else if gpus.len() == 1 {
-                gpus[0].used_by_flare = true;
             }
         }
 
@@ -318,7 +316,11 @@ fn proc_cmdline_is_flare(pid: u32) -> bool {
         return false;
     };
     let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-    (lower.contains("flare") || lower.contains("helios")) && !lower.contains("astrolabe")
+    (lower.contains("flare")
+        || lower.contains("helios")
+        || lower.contains("llama-server")
+        || lower.contains("gufo"))
+        && !lower.contains("astrolabe")
 }
 
 fn parse_device_filter(raw: Option<&str>) -> HashSet<String> {
@@ -359,28 +361,4 @@ pub(crate) fn decode_throttle_reasons(mask: u64) -> Vec<String> {
         .filter(|&&(bit, _)| (mask & bit) != 0)
         .map(|&(_, label)| label.to_string())
         .collect()
-}
-
-fn read_host_meminfo() -> (u64, u64) {
-    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
-        return (0, 0);
-    };
-    let mut total = 0u64;
-    let mut avail = 0u64;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total = parse_kib_bytes(rest);
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail = parse_kib_bytes(rest);
-        }
-    }
-    (total, avail)
-}
-
-fn parse_kib_bytes(s: &str) -> u64 {
-    s.split_whitespace()
-        .next()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|kib| kib * 1024)
-        .unwrap_or(0)
 }

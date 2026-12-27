@@ -3,9 +3,12 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::{AnthropicRequest, ChatRequest, CompletionRequest, FlareClient, ResponsesRequest};
+use crate::client::{
+    AnthropicRequest, ChatRequest, CompletionRequest, CountTokensError, FlareClient,
+    ResponsesRequest,
+};
 use crate::models::{
-    ApiProtocol, HeliosMetricsDelta, ModelInfo, SmokeCheckResult, SmokeSuiteResult,
+    ApiProtocol, EngineKind, HeliosMetricsDelta, ModelInfo, SmokeCheckResult, SmokeSuiteResult,
 };
 use crate::prompts;
 use crate::suites::SuiteEvent;
@@ -138,7 +141,10 @@ pub async fn run_smoke_suite(
         };
         let obs = client.anthropic_messages(&req, Some(cancel)).await;
         let passed = obs.ok && obs.hygiene.is_clean() && obs.malformed_sse_chunks == 0;
-        let detail = if passed {
+        let skip = !passed && should_skip_optional_status(model, obs.http_status);
+        let detail = if skip {
+            format!("not supported by {}", model.engine.label())
+        } else if passed {
             format!(
                 "in={} out={} ttft={} preview={:?}",
                 obs.prompt_tokens.unwrap_or(0),
@@ -159,8 +165,8 @@ pub async fn run_smoke_suite(
                     if stream { "stream" } else { "non-stream" }
                 ),
                 protocol: Some(ApiProtocol::AnthropicMessages),
-                passed,
-                skipped: false,
+                passed: passed || skip,
+                skipped: skip,
                 soft_warning: false,
                 latency_ms: obs.total_ms,
                 detail,
@@ -171,16 +177,21 @@ pub async fn run_smoke_suite(
     if !cancel.is_cancelled() {
         let t0 = Instant::now();
         let ct_res = client
-            .count_tokens(
+            .count_tokens_anthropic(
                 &model.id,
                 &[json!({"role": "user", "content": "Measure exact token count for Astrolabe."})],
             )
             .await;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (passed, detail) = match ct_res {
-            Ok(n) if n > 0 => (true, format!("input_tokens={n}")),
-            Ok(n) => (false, format!("unexpected token count {n}")),
-            Err(e) => (false, e.to_string()),
+        let (passed, skipped, detail) = match ct_res {
+            Ok(n) if n > 0 => (true, false, format!("input_tokens={n}")),
+            Ok(n) => (false, false, format!("unexpected token count {n}")),
+            Err(CountTokensError::HttpStatus { status, .. })
+                if should_skip_optional_status(model, status) =>
+            {
+                (true, true, format!("not supported by {}", model.engine.label()))
+            }
+            Err(e) => (false, false, e.to_string()),
         };
         push(
             &mut checks,
@@ -188,7 +199,7 @@ pub async fn run_smoke_suite(
                 name: "Anthropic count_tokens".into(),
                 protocol: Some(ApiProtocol::AnthropicMessages),
                 passed,
-                skipped: false,
+                skipped,
                 soft_warning: false,
                 latency_ms: ms,
                 detail,
@@ -207,16 +218,19 @@ pub async fn run_smoke_suite(
         };
         let obs = client.responses(&req, Some(cancel)).await;
         let passed = obs.ok && obs.hygiene.is_clean();
+        let skip = !passed && should_skip_optional_status(model, obs.http_status);
         push(
             &mut checks,
             SmokeCheckResult {
                 name: "Responses API (stream)".into(),
                 protocol: Some(ApiProtocol::Responses),
-                passed,
-                skipped: false,
+                passed: passed || skip,
+                skipped: skip,
                 soft_warning: false,
                 latency_ms: obs.total_ms,
-                detail: if passed {
+                detail: if skip {
+                    format!("not supported by {}", model.engine.label())
+                } else if passed {
                     format!("ttft={} preview={:?}", fmt_opt_ms(obs.ttft_ms), obs.text_preview)
                 } else {
                     obs.error.unwrap_or_else(|| obs.hygiene.notes.join("; "))
@@ -340,19 +354,27 @@ pub async fn run_smoke_suite(
         };
         let obs = client.anthropic_messages(&req, Some(cancel)).await;
         let called = obs.ok && obs.tool_calls_seen > 0;
-        let (passed, soft_warning, detail) = if called {
-            (true, false, format!("tool_use blocks={}", obs.tool_calls_seen))
+        let (passed, skipped, soft_warning, detail) = if called {
+            (true, false, false, format!("tool_use blocks={}", obs.tool_calls_seen))
         } else if obs.ok {
             (
                 true,
+                false,
                 true,
                 format!(
                     "HTTP 200 without tool_use (model-dependent): {:?}",
                     obs.text_preview
                 ),
             )
+        } else if should_skip_optional_status(model, obs.http_status) {
+            (
+                true,
+                true,
+                false,
+                format!("not supported by {}", model.engine.label()),
+            )
         } else {
-            (false, false, obs.error.unwrap_or_default())
+            (false, false, false, obs.error.unwrap_or_default())
         };
         push(
             &mut checks,
@@ -360,7 +382,7 @@ pub async fn run_smoke_suite(
                 name: "Tool Call (Anthropic)".into(),
                 protocol: Some(ApiProtocol::AnthropicMessages),
                 passed,
-                skipped: false,
+                skipped,
                 soft_warning,
                 latency_ms: obs.total_ms,
                 detail,
@@ -528,6 +550,23 @@ pub async fn run_smoke_suite(
                     ),
                 )
             }
+            (Some(b), Some(a)) if a.kv_used_ratio().is_some() => {
+                let ratio = a.kv_used_ratio().unwrap_or(0.0);
+                let ok = a.active == 0 && ratio < 1.0;
+                (
+                    ok,
+                    format!(
+                        "active:{}->{} kv_used:{:.1}%",
+                        b.active,
+                        a.active,
+                        ratio * 100.0
+                    ),
+                )
+            }
+            (Some(b), Some(a)) => (
+                a.active == 0,
+                format!("active:{}->{} (no KV pool telemetry)", b.active, a.active),
+            ),
             _ => (true, "metrics unavailable; health ok".into()),
         };
 
@@ -615,6 +654,11 @@ pub async fn run_smoke_suite(
         checks,
         metrics_delta,
     }
+}
+
+fn should_skip_optional_status(model: &ModelInfo, status: u16) -> bool {
+    !matches!(model.engine, EngineKind::Flare | EngineKind::Gufo)
+        && matches!(status, 404 | 405 | 501)
 }
 
 fn fmt_opt_ms(v: Option<f64>) -> String {

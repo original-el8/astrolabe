@@ -1125,7 +1125,7 @@ fn poll_selected_idle(cli: &Cli, app: &AppState, tx: &mpsc::UnboundedSender<BgMe
     });
 
     if app.running_url.as_deref() != Some(inst.base_url.as_str()) {
-        if inst.topology.mode == "local-nvml" {
+        if inst.topology.mode.starts_with("local-") && inst.topology.mode != "local-no-nvml" {
             let tx_t = tx.clone();
             let url_t = inst.base_url.clone();
             let pid = inst.local_pid;
@@ -1133,22 +1133,8 @@ fn poll_selected_idle(cli: &Cli, app: &AppState, tx: &mpsc::UnboundedSender<BgMe
             tokio::spawn(async move {
                 let h = crate::discovery::read_hostname();
                 let res = tokio::task::spawn_blocking(move || {
-                    crate::discovery::nvml::sample_local_gpus(&h, pid, cv.as_deref(), None)
-                        .ok()
-                        .map(|gpus| ClusterTopology {
-                            mode: "local-nvml".into(),
-                            cluster_name: None,
-                            group_name: None,
-                            group_id: None,
-                            hosts: vec![crate::models::HostTopology {
-                                host: h,
-                                address: Some("127.0.0.1".into()),
-                                source: "local-nvml".into(),
-                                reachable: true,
-                                error: None,
-                                gpus,
-                            }],
-                        })
+                    let topo = crate::discovery::sample_local_topology(&h, pid, cv.as_deref(), None);
+                    (topo.mode != "local-no-nvml").then_some(topo)
                 })
                 .await
                 .ok()
@@ -1157,7 +1143,7 @@ fn poll_selected_idle(cli: &Cli, app: &AppState, tx: &mpsc::UnboundedSender<BgMe
                     let _ = tx_t.send(BgMessage::IdleTopologyPoll(url_t, t));
                 }
             });
-        } else if inst.topology.mode == "ssh-nvml"
+        } else if inst.topology.mode.starts_with("ssh-")
             && let Some(target) = inst.ssh_target.clone()
         {
             let tx_t = tx.clone();

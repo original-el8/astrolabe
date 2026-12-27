@@ -360,7 +360,7 @@ pub async fn run_eval_profile(
             "Eval {}: running 1-token prefix-cache warmup scout...",
             kind.short_label()
         )));
-        let mut scout_req = build_chat_request(&model.id, &built, Some(1), &opts, 0);
+        let mut scout_req = build_chat_request(model, &built, Some(1), &opts, 0);
         scout_req.seed = Some(built.fixed_seed.unwrap_or(opts.base_seed));
         let scout_obs = client.chat_completions(&scout_req, Some(cancel)).await;
         if scout_obs.ok {
@@ -410,7 +410,7 @@ pub async fn run_eval_profile(
             break;
         }
         let c = client.clone();
-        let req = build_chat_request(&model.id, &built, max_tokens, &opts, run_idx);
+        let req = build_chat_request(model, &built, max_tokens, &opts, run_idx);
         let cancel_req = cancel.clone();
         handles.push(tokio::spawn(async move {
             let obs = c.chat_completions(&req, Some(&cancel_req)).await;
@@ -584,7 +584,7 @@ pub async fn run_eval_profile(
 }
 
 fn build_chat_request(
-    model_id: &str,
+    model: &ModelInfo,
     built: &BuiltEvalPrompt,
     max_tokens: Option<usize>,
     opts: &EvalRunOptions,
@@ -597,15 +597,10 @@ fn build_chat_request(
     messages.push(json!({"role": "user", "content": built.user_prompt}));
 
     let mut extra = built.extra.clone().unwrap_or_default();
-    if opts.no_thinking {
-        extra.insert("enable_thinking".into(), json!(false));
-        extra.insert("reasoning_effort".into(), json!("none"));
-    } else if let Some(budget) = opts.explicit_thinking_budget {
-        extra.insert("thinking_token_budget".into(), json!(budget));
-    }
+    model.apply_thinking_controls(&mut extra, opts.no_thinking, opts.explicit_thinking_budget);
 
     ChatRequest {
-        model: model_id.to_string(),
+        model: model.id.clone(),
         messages,
         max_tokens,
         temperature: opts.temperature,

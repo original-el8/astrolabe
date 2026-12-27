@@ -1,22 +1,81 @@
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
+use crate::discovery::amd::parse_amd_ssh_section;
 use crate::discovery::nvml::{decode_throttle_reasons, infer_revision};
 use crate::models::{ClusterTopology, GpuTelemetry, HostTopology, MdnsAdvertisement};
 
-/// Single-roundtrip remote probe collecting hostname, `nvidia-smi` GPU metrics (with fallback
-/// to legacy `clocks_throttle_reasons.active`), `/proc/meminfo` (for unified-memory GPUs like
-/// GB10 where NVML reports `[N/A]` VRAM), and active compute apps for Flare GPU attribution.
+/// Single-roundtrip POSIX `sh -c` remote probe collecting hostname, `nvidia-smi` GPU metrics
+/// (with fallback to legacy `clocks_throttle_reasons.active`), Linux `amdgpu` sysfs metrics
+/// (for AMD Strix Halo APUs and discrete AMD GPUs without `amd-smi`/`rocm-smi`), `/proc/meminfo`,
+/// and active compute process attribution for both NVIDIA and AMD.
 const REMOTE_TELEMETRY_CMD: &str = "\
+sh -c \"\
 hostname 2>/dev/null || echo remote; \
-echo '---GPU---'; \
+echo ---GPU---; \
 nvidia-smi --query-gpu=index,uuid,name,compute_cap,memory.total,memory.free,utilization.gpu,utilization.memory,temperature.gpu,clocks.current.sm,clocks.max.sm,power.draw,clocks_event_reasons.active --format=csv,noheader,nounits 2>/dev/null \
 || nvidia-smi --query-gpu=index,uuid,name,compute_cap,memory.total,memory.free,utilization.gpu,utilization.memory,temperature.gpu,clocks.current.sm,clocks.max.sm,power.draw,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null \
-|| nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,utilization.memory,temperature.gpu,clocks.current.sm,clocks.max.sm,power.draw,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null; \
-echo '---MEM---'; \
-awk '/^MemTotal:|^MemAvailable:/{print $1,$2}' /proc/meminfo 2>/dev/null; \
-echo '---PROC---'; \
-nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name --format=csv,noheader 2>/dev/null || true";
+|| nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,utilization.memory,temperature.gpu,clocks.current.sm,clocks.max.sm,power.draw,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null \
+|| true; \
+echo ---AMDGPU---; \
+amd_found=; \
+for d in /sys/class/drm/card*/device; do \
+  [ -d \\\"\\$d\\\" ] || continue; \
+  base=\\$(basename \\\"\\$(dirname \\\"\\$d\\\")\\\"); \
+  case \\\"\\$base\\\" in card[0-9]|card[0-9][0-9]) ;; *) continue ;; esac; \
+  v=\\$(cat \\\"\\$d/vendor\\\" 2>/dev/null || true); \
+  [ \\\"\\$v\\\" = 0x1002 ] || continue; \
+  drv=\\$(basename \\\"\\$(readlink -f \\\"\\$d/driver\\\" 2>/dev/null)\\\" 2>/dev/null || true); \
+  [ \\\"\\$drv\\\" = amdgpu ] || continue; \
+  amd_found=1; \
+  echo CARD_START; \
+  echo card=\\$base; \
+  for r in \\\"\\$d\\\"/drm/renderD*; do [ -e \\\"\\$r\\\" ] && echo render=\\$(basename \\\"\\$r\\\") && break; done; \
+  echo pci_dev=\\$(cat \\\"\\$d/device\\\" 2>/dev/null || true); \
+  [ -r \\\"\\$d/unique_id\\\" ] && echo unique_id=\\$(cat \\\"\\$d/unique_id\\\" 2>/dev/null || true); \
+  [ -r \\\"\\$d/product_name\\\" ] && echo \\\"product_name=\\$(cat \\\"\\$d/product_name\\\" 2>/dev/null || true)\\\"; \
+  [ -r \\\"\\$d/gpu_busy_percent\\\" ] && echo busy=\\$(cat \\\"\\$d/gpu_busy_percent\\\" 2>/dev/null || true); \
+  [ -r \\\"\\$d/mem_busy_percent\\\" ] && echo mem_busy=\\$(cat \\\"\\$d/mem_busy_percent\\\" 2>/dev/null || true); \
+  [ -r \\\"\\$d/mem_info_vram_total\\\" ] && echo vram_total=\\$(cat \\\"\\$d/mem_info_vram_total\\\" 2>/dev/null || true); \
+  [ -r \\\"\\$d/mem_info_vram_used\\\" ] && echo vram_used=\\$(cat \\\"\\$d/mem_info_vram_used\\\" 2>/dev/null || true); \
+  [ -r \\\"\\$d/mem_info_gtt_total\\\" ] && echo gtt_total=\\$(cat \\\"\\$d/mem_info_gtt_total\\\" 2>/dev/null || true); \
+  [ -r \\\"\\$d/mem_info_gtt_used\\\" ] && echo gtt_used=\\$(cat \\\"\\$d/mem_info_gtt_used\\\" 2>/dev/null || true); \
+  [ -r \\\"\\$d/pp_dpm_sclk\\\" ] && printf 'pp_dpm_sclk=%s\\n' \\\"\\$(tr '\\n' ' ' < \\\"\\$d/pp_dpm_sclk\\\" 2>/dev/null || true)\\\"; \
+  for h in \\\"\\$d\\\"/hwmon/hwmon*; do \
+    [ -d \\\"\\$h\\\" ] || continue; \
+    hn=\\$(cat \\\"\\$h/name\\\" 2>/dev/null || true); \
+    [ \\\"\\$hn\\\" = amdgpu ] || continue; \
+    tc=; tj=; \
+    for t in 1 2 3 4; do \
+      [ -r \\\"\\$h/temp\\$t\\\"_input ] || continue; \
+      tl=\\$(cat \\\"\\$h/temp\\$t\\\"_label 2>/dev/null || true); \
+      case \\\"\\$tl\\\" in edge) tc=\\$(cat \\\"\\$h/temp\\$t\\\"_input 2>/dev/null || true) ;; junction) tj=\\$(cat \\\"\\$h/temp\\$t\\\"_input 2>/dev/null || true) ;; esac; \
+    done; \
+    if [ -n \\\"\\$tc\\\" ]; then echo temp_mc=\\$tc; \
+    elif [ -n \\\"\\$tj\\\" ]; then echo temp_mc=\\$tj; \
+    elif [ -r \\\"\\$h/temp1_input\\\" ]; then echo temp_mc=\\$(cat \\\"\\$h/temp1_input\\\" 2>/dev/null || true); fi; \
+    if [ -r \\\"\\$h/power1_average\\\" ]; then echo power_uw=\\$(cat \\\"\\$h/power1_average\\\" 2>/dev/null || true); \
+    elif [ -r \\\"\\$h/power1_input\\\" ]; then echo power_uw=\\$(cat \\\"\\$h/power1_input\\\" 2>/dev/null || true); fi; \
+    [ -r \\\"\\$h/freq1_input\\\" ] && echo freq_hz=\\$(cat \\\"\\$h/freq1_input\\\" 2>/dev/null || true); \
+    break; \
+  done; \
+done; \
+echo ---MEM---; \
+grep -E \\\"^MemTotal:|^MemAvailable:\\\" /proc/meminfo 2>/dev/null || true; \
+echo ---PROC---; \
+nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name --format=csv,noheader 2>/dev/null || true; \
+echo ---AMDPROC---; \
+if [ -n \\\"\\$amd_found\\\" ]; then \
+  for p in /proc/[0-9]*; do \
+    [ -r \\\"\\$p/comm\\\" ] || continue; \
+    c=\\$(cat \\\"\\$p/comm\\\" 2>/dev/null || true); \
+    case \\\"\\$c\\\" in *gufo*|*llama-server*|*flare*|*helios*) ;; *) continue ;; esac; \
+    for fd in \\\"\\$p\\\"/fd/*; do \
+      t=\\$(readlink \\\"\\$fd\\\" 2>/dev/null || true); \
+      case \\\"\\$t\\\" in /dev/dri/renderD*) basename \\\"\\$t\\\" ;; /dev/kfd) echo kfd ;; esac; \
+    done; \
+  done 2>/dev/null | sort -u || true; \
+fi\"";
 
 /// Builds ordered candidate SSH destinations for a remote Flare instance.
 ///
@@ -34,6 +93,17 @@ pub fn candidate_ssh_targets(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if explicit.contains(',') {
+            let joined = explicit
+                .split(',')
+                .map(|part| apply_user(part, ssh_user))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !joined.is_empty() {
+                return vec![joined];
+            }
+        }
         return vec![apply_user(explicit, ssh_user)];
     }
 
@@ -166,9 +236,109 @@ fn ensure_control_master(ssh_target: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Queries GPU telemetry from a remote host over SSH using OpenSSH ControlMaster multiplexing
-/// (`BatchMode=yes`, `ConnectTimeout=2`, stdin `/dev/null` so it never blocks or steals TUI input).
+/// Queries GPU telemetry from one host or a comma-separated list of hosts over SSH using
+/// OpenSSH ControlMaster multiplexing (`BatchMode=yes`, `ConnectTimeout=2`, stdin `/dev/null`).
 pub fn sample_remote_topology(ssh_target: &str) -> Result<ClusterTopology, String> {
+    if ssh_target.contains(',') {
+        let targets: Vec<&str> = ssh_target
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if targets.len() > 1 {
+            let results: Vec<(&str, Result<ClusterTopology, String>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = targets
+                    .iter()
+                    .map(|&t| (t, s.spawn(move || sample_single_remote_topology(t))))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(t, h)| {
+                        let res = h
+                            .join()
+                            .unwrap_or_else(|_| Err(format!("ssh thread panicked for {t}")));
+                        (t, res)
+                    })
+                    .collect()
+            });
+            return merge_remote_topologies(results);
+        } else if let Some(&only) = targets.first() {
+            return sample_single_remote_topology(only);
+        }
+    }
+    sample_single_remote_topology(ssh_target)
+}
+
+fn merge_remote_topologies(
+    results: Vec<(&str, Result<ClusterTopology, String>)>,
+) -> Result<ClusterTopology, String> {
+    let mut hosts = Vec::new();
+    let mut has_nvml = false;
+    let mut has_amd = false;
+    let mut any_gpus = false;
+    let mut errors = Vec::new();
+
+    for (target, res) in results {
+        match res {
+            Ok(topo) => {
+                match topo.mode.as_str() {
+                    "ssh-nvml" => has_nvml = true,
+                    "ssh-amd" => has_amd = true,
+                    "ssh-hybrid" => {
+                        has_nvml = true;
+                        has_amd = true;
+                    }
+                    _ => {}
+                }
+                for h in topo.hosts {
+                    if !h.gpus.is_empty() {
+                        any_gpus = true;
+                    }
+                    hosts.push(h);
+                }
+            }
+            Err(err) => {
+                errors.push(err.clone());
+                hosts.push(HostTopology {
+                    host: target.rsplit('@').next().unwrap_or(target).to_string(),
+                    address: Some(target.to_string()),
+                    source: "ssh".into(),
+                    reachable: false,
+                    error: Some(err),
+                    gpus: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if !any_gpus {
+        return Err(if errors.is_empty() {
+            "no GPUs parsed from remote SSH hosts".into()
+        } else {
+            errors.join("; ")
+        });
+    }
+
+    let mode = ssh_mode(has_nvml, has_amd);
+
+    Ok(ClusterTopology {
+        mode: mode.into(),
+        cluster_name: None,
+        group_name: None,
+        group_id: None,
+        hosts,
+    })
+}
+
+fn ssh_mode(has_nvml: bool, has_amd: bool) -> &'static str {
+    match (has_nvml, has_amd) {
+        (true, true) => "ssh-hybrid",
+        (false, true) => "ssh-amd",
+        _ => "ssh-nvml",
+    }
+}
+
+fn sample_single_remote_topology(ssh_target: &str) -> Result<ClusterTopology, String> {
     let has_master = ensure_control_master(ssh_target);
     let mut cmd = Command::new("ssh");
     cmd.args([
@@ -216,9 +386,12 @@ pub(crate) fn parse_remote_telemetry(
     let mut section = "HOST";
     let mut remote_host = String::new();
     let mut gpu_lines: Vec<&str> = Vec::new();
+    let mut amd_lines: Vec<&str> = Vec::new();
     let mut mem_total_bytes = 0u64;
     let mut mem_avail_bytes = 0u64;
     let mut flare_gpu_uuids: HashSet<String> = HashSet::new();
+    let mut active_amd_renders: HashSet<String> = HashSet::new();
+    let mut amd_kfd_active = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -230,12 +403,20 @@ pub(crate) fn parse_remote_telemetry(
                 section = "GPU";
                 continue;
             }
+            "---AMDGPU---" => {
+                section = "AMDGPU";
+                continue;
+            }
             "---MEM---" => {
                 section = "MEM";
                 continue;
             }
             "---PROC---" => {
                 section = "PROC";
+                continue;
+            }
+            "---AMDPROC---" => {
+                section = "AMDPROC";
                 continue;
             }
             _ => {}
@@ -248,6 +429,7 @@ pub(crate) fn parse_remote_telemetry(
                 }
             }
             "GPU" => gpu_lines.push(trimmed),
+            "AMDGPU" => amd_lines.push(trimmed),
             "MEM" => {
                 let mut parts = trimmed.split_whitespace();
                 let key = parts.next().unwrap_or("");
@@ -266,9 +448,20 @@ pub(crate) fn parse_remote_telemetry(
                 if cols.len() >= 3 {
                     let uuid = cols[0];
                     let proc_name = cols[2].to_ascii_lowercase();
-                    if proc_name.contains("flare") || proc_name.contains("helios") {
+                    if proc_name.contains("flare")
+                        || proc_name.contains("helios")
+                        || proc_name.contains("llama-server")
+                        || proc_name.contains("gufo")
+                    {
                         flare_gpu_uuids.insert(uuid.to_string());
                     }
+                }
+            }
+            "AMDPROC" => {
+                if trimmed == "kfd" {
+                    amd_kfd_active = true;
+                } else if trimmed.starts_with("renderD") {
+                    active_amd_renders.insert(trimmed.to_string());
                 }
             }
             _ => {}
@@ -283,7 +476,7 @@ pub(crate) fn parse_remote_telemetry(
             .to_string();
     }
 
-    let mut gpus = Vec::new();
+    let mut nvidia_gpus = Vec::new();
     for line in gpu_lines {
         if let Some(gpu) = parse_nvidia_smi_csv_line(
             line,
@@ -292,32 +485,48 @@ pub(crate) fn parse_remote_telemetry(
             mem_avail_bytes,
             &flare_gpu_uuids,
         ) {
-            gpus.push(gpu);
+            nvidia_gpus.push(gpu);
         }
     }
 
+    let has_nvidia = !nvidia_gpus.is_empty();
+    let amd_gpus = parse_amd_ssh_section(
+        &amd_lines,
+        &remote_host,
+        nvidia_gpus.len() as u32,
+        mem_total_bytes,
+        &active_amd_renders,
+        amd_kfd_active,
+        has_nvidia,
+    );
+    let has_amd = !amd_gpus.is_empty();
+
+    let mut gpus = nvidia_gpus;
+    gpus.extend(amd_gpus);
+
     if gpus.is_empty() {
-        return Err(format!("no nvidia-smi GPUs parsed from {ssh_target}"));
+        return Err(format!("no NVIDIA or AMD GPUs parsed from {ssh_target}"));
     }
 
-    // If compute-app query didn't match a named `flare`/`helios` process (e.g., container or
-    // non-root host visibility), treat all GPUs on the remote serving box as active so live
-    // telemetry cards and Discord summaries populate cleanly.
+    // If neither NVIDIA nor AMD process attribution matched, treat all GPUs on the remote serving
+    // box as active so live telemetry cards and Discord summaries populate cleanly.
     if !gpus.iter().any(|g| g.used_by_flare) {
         for g in &mut gpus {
             g.used_by_flare = true;
         }
     }
 
+    let mode = ssh_mode(has_nvidia, has_amd);
+
     Ok(ClusterTopology {
-        mode: "ssh-nvml".into(),
+        mode: mode.into(),
         cluster_name: None,
         group_name: None,
         group_id: None,
         hosts: vec![HostTopology {
             host: remote_host,
             address: Some(ssh_target.to_string()),
-            source: "ssh-nvml".into(),
+            source: mode.into(),
             reachable: true,
             error: None,
             gpus,
@@ -490,6 +699,75 @@ GPU-aaa, 9123, flare
         assert!(g0.throttle_reasons.is_empty());
         assert!(g1.throttle_reasons.is_empty()); // 0x1 = gpu_idle ignored
         assert_eq!(g0.memory_total_bytes, 32607 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parses_hybrid_nvidia_and_amd_telemetry() {
+        let raw = "\
+hybrid-node
+---GPU---
+0, GPU-4090, NVIDIA GeForce RTX 4090, 8.9, 49140, 12000, 95, 70, 62, 2520, 3105, 340.5, 0x0000000000000000
+---AMDGPU---
+CARD_START
+card=card2
+render=renderD128
+pci_dev=0x1586
+busy=0
+vram_total=536870912
+vram_used=433963008
+gtt_total=134299607040
+gtt_used=58019840
+temp_mc=26000
+power_uw=4986000
+freq_hz=623000000
+pp_dpm_sclk=0: 600Mhz  1: 623Mhz * 2: 2900Mhz
+---MEM---
+MemTotal: 131151968
+MemAvailable: 120000000
+---PROC---
+GPU-4090, 1234, /usr/local/bin/llama-server
+---AMDPROC---
+";
+        let topo = parse_remote_telemetry(raw, "hybrid-node").unwrap();
+        assert_eq!(topo.mode, "ssh-hybrid");
+        assert_eq!(topo.hosts[0].gpus.len(), 2);
+        let nv = &topo.hosts[0].gpus[0];
+        let amd = &topo.hosts[0].gpus[1];
+        assert_eq!(nv.revision, "sm89");
+        assert!(nv.used_by_flare);
+        assert_eq!(amd.revision, "gfx1151");
+        assert_eq!(amd.index, 1);
+        assert!(!amd.used_by_flare);
+
+        // Now flip attribution to gufo on AMD APU via its render node
+        let raw_amd_active = raw
+            .replace("GPU-4090, 1234, /usr/local/bin/llama-server", "")
+            .replace("---AMDPROC---\n", "---AMDPROC---\nrenderD128\n");
+        let topo2 = parse_remote_telemetry(&raw_amd_active, "hybrid-node").unwrap();
+        assert!(!topo2.hosts[0].gpus[0].used_by_flare);
+        assert!(topo2.hosts[0].gpus[1].used_by_flare);
+    }
+
+    #[test]
+    fn merges_multi_host_ssh_targets() {
+        let cands = candidate_ssh_targets("http://node0:8080", None, Some("node0,node1"), None);
+        assert_eq!(cands, vec!["node0,node1"]);
+        let cands_user =
+            candidate_ssh_targets("http://node0:8080", None, Some("node0, alice@node1"), Some("ops"));
+        assert_eq!(cands_user, vec!["ops@node0,alice@node1"]);
+
+        let t1 = parse_remote_telemetry(
+            "node0\n---AMDGPU---\nCARD_START\ncard=card1\nrender=renderD128\npci_dev=0x1586\nbusy=80\nvram_total=536870912\nvram_used=450000000\ngtt_total=134299615232\ngtt_used=40000000000\ntemp_mc=61000\npower_uw=85000000\nfreq_hz=2400000000\npp_dpm_sclk=0: 600Mhz 1: 2400Mhz * 2: 2900Mhz\n---AMDPROC---\nrenderD128\n",
+            "node0",
+        );
+        let t2 = parse_remote_telemetry(
+            "node1\n---AMDGPU---\nCARD_START\ncard=card2\nrender=renderD128\npci_dev=0x1586\nbusy=78\nvram_total=536870912\nvram_used=430000000\ngtt_total=134299607040\ngtt_used=39000000000\ntemp_mc=58000\npower_uw=82000000\nfreq_hz=2380000000\npp_dpm_sclk=0: 600Mhz 1: 2380Mhz * 2: 2900Mhz\n---AMDPROC---\nrenderD128\n",
+            "node1",
+        );
+        let merged = merge_remote_topologies(vec![("node0", t1), ("node1", t2)]).unwrap();
+        assert_eq!(merged.mode, "ssh-amd");
+        assert_eq!(merged.hosts.len(), 2);
+        assert_eq!(merged.active_flare_gpus().len(), 2);
     }
 
     #[test]
