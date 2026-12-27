@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -10,6 +11,7 @@ const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AmdCardRaw {
     pub card_name: String,
+    pub render_node: String,
     pub pci_dev: String,
     pub unique_id: String,
     pub product_name: String,
@@ -51,10 +53,11 @@ pub fn sample_local_amd_gpus(
     card_names.sort();
 
     let (host_mem_total, _) = read_host_meminfo();
-    let local_amd_active = match target_pid {
-        Some(pid) => pid_uses_amd_device(pid),
-        None => any_serving_proc_uses_amd_device(),
-    };
+    let mut local_attr = AmdProcAttribution::default();
+    match target_pid {
+        Some(pid) => collect_pid_amd_devices(pid, &mut local_attr),
+        None => collect_serving_procs_amd_devices(&mut local_attr),
+    }
 
     let mut gpus = Vec::new();
     for card_name in card_names {
@@ -73,6 +76,7 @@ pub fn sample_local_amd_gpus(
 
         let mut raw = AmdCardRaw {
             card_name: card_name.clone(),
+            render_node: read_card_render_node(&dev),
             pci_dev: read_trimmed(dev.join("device")).unwrap_or_default(),
             unique_id: read_trimmed(dev.join("unique_id")).unwrap_or_default(),
             product_name: read_trimmed(dev.join("product_name"))
@@ -106,7 +110,7 @@ pub fn sample_local_amd_gpus(
             }
         }
 
-        let used = local_amd_active
+        let used = local_attr.matches_card(&raw.render_node)
             || (!has_nvidia_gpus
                 && (raw.busy_pct.is_some_and(|b| b > 5)
                     || (raw.is_apu() && raw.gtt_used > TWO_GIB)));
@@ -132,7 +136,8 @@ pub(crate) fn parse_amd_ssh_section(
     remote_host: &str,
     index_offset: u32,
     host_mem_total: u64,
-    amd_proc_active: bool,
+    active_renders: &HashSet<String>,
+    amd_kfd_active: bool,
     has_nvidia_gpus: bool,
 ) -> Vec<GpuTelemetry> {
     let mut cards: Vec<AmdCardRaw> = Vec::new();
@@ -161,6 +166,7 @@ pub(crate) fn parse_amd_ssh_section(
         let val = val.trim();
         match key.trim() {
             "card" => card.card_name = val.to_string(),
+            "render" => card.render_node = val.to_string(),
             "pci_dev" => card.pci_dev = val.to_string(),
             "unique_id" => card.unique_id = val.to_string(),
             "product_name" => card.product_name = val.to_string(),
@@ -188,11 +194,15 @@ pub(crate) fn parse_amd_ssh_section(
         cards.push(c);
     }
 
+    let attr = AmdProcAttribution {
+        render_nodes: active_renders.clone(),
+        uses_kfd: amd_kfd_active,
+    };
     cards
         .iter()
         .enumerate()
         .map(|(i, raw)| {
-            let used = amd_proc_active
+            let used = attr.matches_card(&raw.render_node)
                 || (!has_nvidia_gpus
                     && (raw.busy_pct.is_some_and(|b| b > 5)
                         || (raw.is_apu() && raw.gtt_used > TWO_GIB)));
@@ -373,24 +383,56 @@ fn read_preferred_temp_mc(hwmon: &Path) -> Option<i64> {
     junction.or_else(|| read_trimmed(hwmon.join("temp1_input")).and_then(|s| s.parse::<i64>().ok()))
 }
 
-fn pid_uses_amd_device(pid: u32) -> bool {
+#[derive(Clone, Debug, Default)]
+struct AmdProcAttribution {
+    render_nodes: HashSet<String>,
+    uses_kfd: bool,
+}
+
+impl AmdProcAttribution {
+    fn matches_card(&self, render_node: &str) -> bool {
+        self.uses_kfd
+            || (!render_node.is_empty() && self.render_nodes.contains(render_node))
+            || (render_node.is_empty() && !self.render_nodes.is_empty())
+    }
+}
+
+fn read_card_render_node(dev: &Path) -> String {
+    let Ok(entries) = fs::read_dir(dev.join("drm")) else {
+        return String::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("renderD") {
+            return s.into_owned();
+        }
+    }
+    String::new()
+}
+
+fn collect_pid_amd_devices(pid: u32, out: &mut AmdProcAttribution) {
     let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
+        return;
     };
     for fd in fds.flatten() {
         if let Ok(target) = fs::read_link(fd.path())
             && let Some(s) = target.to_str()
-            && (s.starts_with("/dev/dri/renderD") || s == "/dev/kfd")
         {
-            return true;
+            if let Some(node) = s.strip_prefix("/dev/dri/")
+                && node.starts_with("renderD")
+            {
+                out.render_nodes.insert(node.to_string());
+            } else if s == "/dev/kfd" {
+                out.uses_kfd = true;
+            }
         }
     }
-    false
 }
 
-fn any_serving_proc_uses_amd_device() -> bool {
+fn collect_serving_procs_amd_devices(out: &mut AmdProcAttribution) {
     let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
+        return;
     };
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
@@ -403,11 +445,10 @@ fn any_serving_proc_uses_amd_device() -> bool {
             || comm.contains("llama-server")
             || comm.contains("flare")
             || comm.contains("helios");
-        if is_server && pid_uses_amd_device(pid) {
-            return true;
+        if is_server {
+            collect_pid_amd_devices(pid, out);
         }
     }
-    false
 }
 
 #[cfg(test)]
@@ -443,7 +484,15 @@ mod tests {
             "pp_dpm_sclk=0: 600Mhz  1: 622Mhz * 2: 2900Mhz",
         ];
         let mem_total = 131_151_968u64 * 1024;
-        let gpus = parse_amd_ssh_section(&lines, "apu-node", 0, mem_total, true, false);
+        let gpus = parse_amd_ssh_section(
+            &lines,
+            "apu-node",
+            0,
+            mem_total,
+            &HashSet::new(),
+            true,
+            false,
+        );
         assert_eq!(gpus.len(), 1);
         let g = &gpus[0];
         assert_eq!(g.host, "apu-node");
@@ -486,5 +535,37 @@ mod tests {
         assert_eq!(g.memory_free_bytes, 8 * 1024 * 1024 * 1024);
         assert_eq!(g.clock_mhz, Some(2400));
         assert_eq!(g.max_clock_mhz, Some(2600));
+    }
+
+    #[test]
+    fn attributes_multi_amd_cards_per_render_node() {
+        let lines = vec![
+            "CARD_START",
+            "card=card0",
+            "render=renderD128",
+            "pci_dev=0x744c",
+            "busy=0",
+            "vram_total=25769803776",
+            "vram_used=1000000000",
+            "CARD_START",
+            "card=card1",
+            "render=renderD129",
+            "pci_dev=0x744c",
+            "busy=0",
+            "vram_total=25769803776",
+            "vram_used=1000000000",
+        ];
+        let mut renders = HashSet::new();
+        renders.insert("renderD128".to_string());
+        let gpus = parse_amd_ssh_section(&lines, "multi-amd", 0, 0, &renders, false, false);
+        assert_eq!(gpus.len(), 2);
+        assert!(gpus[0].used_by_flare);
+        assert!(!gpus[1].used_by_flare);
+
+        // `/dev/kfd` is shared across AMD devices, so it marks both active.
+        let gpus_kfd =
+            parse_amd_ssh_section(&lines, "multi-amd", 0, 0, &HashSet::new(), true, false);
+        assert!(gpus_kfd[0].used_by_flare);
+        assert!(gpus_kfd[1].used_by_flare);
     }
 }

@@ -197,30 +197,34 @@ impl FlareClient {
     }
 
     pub async fn check_health(&self) -> Result<bool> {
-        // Probe `/ready` first: Gufo answers 200 on `/health` even while loading and gates
-        // readiness on `/ready` (returning 503 until weights are loaded).
-        let ready_url = format!("{}/ready", self.base_url);
-        let ready_resp = self
-            .http
-            .get(&ready_url)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await?;
-        if ready_resp.status().is_success() {
-            return Ok(true);
-        }
-        if ready_resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Ok(false);
-        }
-
+        // Probe `/health` first: Flare, llama.cpp, and Gufo all serve `/health` (Gufo returns
+        // 503 across routes including `/health` while weights are still loading).
         let url = format!("{}/health", self.base_url);
         let resp = self
             .http
             .get(&url)
+            .headers(self.auth_headers(false))
             .timeout(Duration::from_secs(3))
             .send()
             .await?;
-        Ok(resp.status().is_success())
+        if resp.status().is_success() {
+            return Ok(true);
+        }
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            let ready_url = format!("{}/ready", self.base_url);
+            let ready_resp = self
+                .http
+                .get(&ready_url)
+                .headers(self.auth_headers(false))
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await?;
+            return Ok(ready_resp.status().is_success());
+        }
+        Ok(false)
     }
 
     pub async fn fetch_metrics(&self) -> Result<HeliosMetrics> {
@@ -324,9 +328,13 @@ impl FlareClient {
         Ok((models, raw))
     }
 
-    /// Calls Anthropic `POST /v1/messages/count_tokens` to get exact server-side token count,
-    /// falling back to `POST /tokenize` for `llama.cpp` builds without `count_tokens`.
-    pub async fn count_tokens(&self, model: &str, messages: &[Value]) -> Result<usize> {
+    /// Calls Anthropic `POST /v1/messages/count_tokens` strictly, without falling back to
+    /// `/tokenize`. Used by smoke checks so missing Anthropic endpoints are reported as skipped.
+    pub async fn count_tokens_anthropic(
+        &self,
+        model: &str,
+        messages: &[Value],
+    ) -> std::result::Result<usize, CountTokensError> {
         let url = format!("{}/v1/messages/count_tokens", self.base_url);
         let body = json!({
             "model": model,
@@ -339,54 +347,99 @@ impl FlareClient {
             .json(&body)
             .timeout(Duration::from_secs(30))
             .send()
-            .await?;
+            .await
+            .map_err(|e| CountTokensError::Other(e.into()))?;
         let status = resp.status();
         if status.is_success() {
-            let val: Value = resp.json().await?;
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| CountTokensError::Other(e.into()))?;
             return val["input_tokens"]
                 .as_u64()
                 .map(|n| n as usize)
-                .ok_or_else(|| anyhow!("count_tokens response missing input_tokens: {val}"));
+                .ok_or_else(|| {
+                    CountTokensError::Other(anyhow!(
+                        "count_tokens response missing input_tokens: {val}"
+                    ))
+                });
         }
-
-        if matches!(
-            status,
-            reqwest::StatusCode::NOT_FOUND
-                | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                | reqwest::StatusCode::NOT_IMPLEMENTED
-        ) {
-            let combined = messages
-                .iter()
-                .filter_map(|m| m.get("content").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tok_url = format!("{}/tokenize", self.base_url);
-            let tok_body = json!({
-                "content": combined,
-                "add_special": true,
-            });
-            let tok_resp = self
-                .http
-                .post(&tok_url)
-                .headers(self.auth_headers(false))
-                .json(&tok_body)
-                .timeout(Duration::from_secs(30))
-                .send()
-                .await?;
-            let tok_status = tok_resp.status();
-            if tok_status.is_success() {
-                let val: Value = tok_resp.json().await?;
-                if let Some(arr) = val["tokens"].as_array() {
-                    return Ok(arr.len());
-                }
-                bail!("tokenize response missing tokens array: {val}");
-            }
-            let tok_txt = tok_resp.text().await.unwrap_or_default();
-            bail!("count_tokens HTTP {status}; tokenize HTTP {tok_status}: {tok_txt}");
-        }
-
         let txt = resp.text().await.unwrap_or_default();
-        bail!("count_tokens HTTP {status}: {txt}");
+        Err(CountTokensError::HttpStatus {
+            status: status.as_u16(),
+            body: txt,
+        })
+    }
+
+    /// Gets server-side token count via `POST /v1/messages/count_tokens`, falling back to
+    /// `POST /apply-template` + `POST /tokenize` (or text-only `POST /tokenize`) on `404`/`405`/`501`.
+    pub async fn count_tokens(&self, model: &str, messages: &[Value]) -> Result<usize> {
+        let (status, body) = match self.count_tokens_anthropic(model, messages).await {
+            Ok(n) => return Ok(n),
+            Err(CountTokensError::HttpStatus { status, body })
+                if matches!(status, 404 | 405 | 501) =>
+            {
+                (status, body)
+            }
+            Err(e) => return Err(e.into_anyhow()),
+        };
+
+        // Prefer template-aware tokenization when `/apply-template` is available.
+        let tpl_url = format!("{}/apply-template", self.base_url);
+        let tpl_resp = self
+            .http
+            .post(&tpl_url)
+            .headers(self.auth_headers(false))
+            .json(&json!({ "messages": messages }))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await;
+        if let Ok(resp) = tpl_resp
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<Value>().await
+            && let Some(prompt) = val["prompt"].as_str()
+        {
+            return self.post_tokenize(prompt, false, status).await;
+        }
+
+        // Fall back to direct text tokenization only when messages contain no non-text blocks.
+        let Some(combined) = extract_plain_text_messages(messages) else {
+            bail!(
+                "count_tokens HTTP {status}: {body} (refusing lossy /tokenize fallback on multimodal content)"
+            );
+        };
+        self.post_tokenize(&combined, true, status).await
+    }
+
+    async fn post_tokenize(
+        &self,
+        content: &str,
+        add_special: bool,
+        count_tokens_status: u16,
+    ) -> Result<usize> {
+        let tok_url = format!("{}/tokenize", self.base_url);
+        let tok_body = json!({
+            "content": content,
+            "add_special": add_special,
+        });
+        let tok_resp = self
+            .http
+            .post(&tok_url)
+            .headers(self.auth_headers(false))
+            .json(&tok_body)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?;
+        let tok_status = tok_resp.status();
+        if tok_status.is_success() {
+            let val: Value = tok_resp.json().await?;
+            if let Some(arr) = val["tokens"].as_array() {
+                return Ok(arr.len());
+            }
+            bail!("tokenize response missing tokens array: {val}");
+        }
+        let tok_txt = tok_resp.text().await.unwrap_or_default();
+        bail!("count_tokens HTTP {count_tokens_status}; tokenize HTTP {tok_status}: {tok_txt}");
     }
 
     pub async fn chat_completions(
@@ -410,7 +463,7 @@ impl FlareClient {
             obj.insert("stream_options".into(), json!({"include_usage": true}));
         }
         if let Some(seed) = req.seed {
-            obj.insert("seed".into(), json!(clamp_openai_seed(seed)));
+            obj.insert("seed".into(), json!(mask_openai_seed(seed)));
         }
         if let Some(ref stop) = req.stop {
             obj.insert("stop".into(), json!(stop));
@@ -464,7 +517,7 @@ impl FlareClient {
             obj.insert("stream_options".into(), json!({"include_usage": true}));
         }
         if let Some(seed) = req.seed {
-            obj.insert("seed".into(), json!(clamp_openai_seed(seed)));
+            obj.insert("seed".into(), json!(mask_openai_seed(seed)));
         }
         if let Some(ref stop) = req.stop {
             obj.insert("stop".into(), json!(stop));
@@ -1212,7 +1265,59 @@ fn truncate(s: &str, max_chars: usize) -> String {
     out
 }
 
-pub(crate) fn clamp_openai_seed(seed: u64) -> i64 {
+/// Structured error from strict `POST /v1/messages/count_tokens`.
+#[derive(Debug)]
+pub enum CountTokensError {
+    HttpStatus { status: u16, body: String },
+    Other(anyhow::Error),
+}
+
+impl CountTokensError {
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::HttpStatus { status, body } => anyhow!("count_tokens HTTP {status}: {body}"),
+            Self::Other(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for CountTokensError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus { status, body } => write!(f, "count_tokens HTTP {status}: {body}"),
+            Self::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for CountTokensError {}
+
+fn extract_plain_text_messages(messages: &[Value]) -> Option<String> {
+    let mut parts = Vec::new();
+    for msg in messages {
+        match msg.get("content") {
+            Some(Value::String(s)) => parts.push(s.as_str()),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    let is_text = item["type"].as_str().is_none_or(|t| t == "text");
+                    if is_text && let Some(s) = item["text"].as_str() {
+                        parts.push(s);
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => return None,
+        }
+    }
+    Some(parts.join("\n"))
+}
+
+/// Masks a `u64` seed to the non-negative signed 64-bit integer range (`0..=i64::MAX`).
+/// Masking is used instead of saturating clamp so `seed + slot` offsets retain 63 bits of
+/// entropy and stay distinct across high-bit custom seeds.
+pub(crate) fn mask_openai_seed(seed: u64) -> i64 {
     (seed & (i64::MAX as u64)) as i64
 }
 
@@ -1229,7 +1334,13 @@ pub(crate) fn parse_props_json(val: &Value) -> Option<PropsInfo> {
     if !val.is_object() {
         return None;
     }
-    let gen_settings = val.get("default_generation_settings");
+    let gen_settings = val.get("default_generation_settings").filter(|v| v.is_object());
+    let has_total_slots = val["total_slots"].as_u64().is_some_and(|v| v > 0);
+    let has_modalities = val.get("modalities").is_some_and(|v| v.is_object());
+    let has_build_info = val.get("build_info").is_some_and(|v| v.is_string());
+    if gen_settings.is_none() && !has_total_slots && !has_modalities && !has_build_info {
+        return None;
+    }
     let n_ctx = gen_settings
         .and_then(|g| g["n_ctx"].as_u64())
         .map(|v| v as usize)
@@ -1242,8 +1353,7 @@ pub(crate) fn parse_props_json(val: &Value) -> Option<PropsInfo> {
     let vision = val["modalities"]["vision"].as_bool().unwrap_or(false);
     let is_gufo_hint = val["build_info"]
         .as_str()
-        .is_some_and(|s| s.to_ascii_lowercase().contains("gufo"))
-        || val.get("max_prompt_tokens").is_some();
+        .is_some_and(|s| s.to_ascii_lowercase().contains("gufo"));
     Some(PropsInfo {
         n_ctx,
         total_slots,
@@ -1351,20 +1461,21 @@ pub(crate) fn parse_metrics_prometheus(text: &str) -> Result<HeliosMetrics> {
         bail!("no recognized llamacpp/gufo metrics found");
     }
 
+    // In llama.cpp (`server-context.cpp`), `llamacpp:n_decode_total` counts server-wide
+    // target-model `llama_decode()` calls (including target verification steps and prefill
+    // chunks, excluding drafter calls), whereas `spec_decode_num_drafts_total` is per-slot and
+    // flushed only when a request completes. Prefer `n_decode_total` when present so live
+    // polling and batched `C>1` runs stay consistent, falling back to `spec_drafts` for Gufo.
     let verify_steps = match n_decode_total {
         Some(n) => n,
         None if spec_drafts > 0 => spec_drafts,
         None => 0,
     };
-    let (total_pages, free_pages) = match kv_ratio {
-        Some(r) => (1000u64, ((1.0 - r).clamp(0.0, 1.0) * 1000.0).round() as u64),
-        None => (0u64, 0u64),
-    };
 
     Ok(HeliosMetrics {
         prefill_tokens,
         generated_tokens,
-        draft_steps: spec_drafts,
+        draft_steps: spec_draft_tokens,
         verify_steps,
         verification_drafts: spec_draft_tokens,
         verification_rounds: spec_drafts,
@@ -1373,9 +1484,7 @@ pub(crate) fn parse_metrics_prometheus(text: &str) -> Result<HeliosMetrics> {
         active,
         pending,
         reused_tokens,
-        free_pages,
-        total_pages,
-        page_tokens: 0,
+        kv_usage_ratio: kv_ratio,
         learned_drafter: spec_drafts > 0,
         ..Default::default()
     })
@@ -1533,15 +1642,17 @@ llamacpp:kv_cache_usage_ratio 0.10
 ";
         let m0 = parse_metrics_prometheus(before).unwrap();
         let m1 = parse_metrics_prometheus(after).unwrap();
-        assert_eq!(m0.total_pages, 1000);
-        assert_eq!(m0.free_pages, 750);
-        assert_eq!(m0.page_tokens, 0);
+        assert_eq!(m0.total_pages, 0);
+        assert_eq!(m0.free_pages, 0);
+        assert_eq!(m0.kv_usage_ratio, Some(0.25));
+        assert_eq!(m0.kv_used_ratio(), Some(0.25));
         assert!(m0.learned_drafter);
 
         let delta = HeliosMetricsDelta::between(&m0, &m1, 10.0);
         assert_eq!(delta.prefill_tokens, 5000);
         assert_eq!(delta.reused_tokens, 0);
         assert_eq!(delta.generated_tokens, 400);
+        assert_eq!(delta.draft_steps, 300);
         assert_eq!(delta.verify_steps, 100);
         assert!((delta.mtp_acceptance_rate.unwrap() - (200.0 / 300.0)).abs() < 1e-6);
         assert!((delta.tokens_per_verify_step.unwrap() - 4.0).abs() < 1e-6);
@@ -1581,7 +1692,9 @@ llamacpp:kv_cache_usage_ratio 0.5
         let m1 = parse_metrics_prometheus(after).unwrap();
         assert_eq!(m0.verify_steps, 0);
         assert_eq!(m1.verify_steps, 100);
-        assert_eq!(m1.free_pages, 500);
+        assert_eq!(m1.total_pages, 0);
+        assert_eq!(m1.kv_usage_ratio, Some(0.5));
+        assert_eq!(m1.kv_used_ratio(), Some(0.5));
         let delta = HeliosMetricsDelta::between(&m0, &m1, 5.0);
         assert_eq!(delta.prefill_tokens, 2048);
         assert_eq!(delta.reused_tokens, 512);
@@ -1603,6 +1716,9 @@ llamacpp:kv_cache_usage_ratio 0.5
         assert_eq!(props.n_ctx, Some(262144));
         assert_eq!(props.total_slots, Some(3));
         assert!(props.vision);
+
+        assert!(parse_props_json(&json!({})).is_none());
+        assert!(parse_props_json(&json!({ "foo": "bar" })).is_none());
 
         let gufo_raw = json!({
             "object": "list",
@@ -1671,10 +1787,316 @@ llamacpp:kv_cache_usage_ratio 0.5
     }
 
     #[test]
-    fn clamps_u64_seed_to_signed_64_bit_range() {
-        assert_eq!(clamp_openai_seed(42), 42);
-        assert_eq!(clamp_openai_seed(i64::MAX as u64), i64::MAX);
-        assert_eq!(clamp_openai_seed(u64::MAX), i64::MAX);
-        assert_eq!(clamp_openai_seed(0x8000_0000_0000_0005), 5);
+    fn masks_u64_seed_to_signed_64_bit_range() {
+        assert_eq!(mask_openai_seed(42), 42);
+        assert_eq!(mask_openai_seed(i64::MAX as u64), i64::MAX);
+        assert_eq!(mask_openai_seed(u64::MAX), i64::MAX);
+        assert_eq!(mask_openai_seed(0x8000_0000_0000_0005), 5);
+    }
+
+    async fn spawn_test_router(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn check_health_probes_health_first_with_auth_and_falls_back_to_ready() {
+        use axum::http::{HeaderMap as AxHeaders, StatusCode};
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+
+        let mode = Arc::new(AtomicUsize::new(200));
+        let ready_hits = Arc::new(AtomicUsize::new(0));
+        let saw_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let m_h = Arc::clone(&mode);
+        let a_h = Arc::clone(&saw_auth);
+        let r_hits = Arc::clone(&ready_hits);
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                get(move |headers: AxHeaders| {
+                    let m = Arc::clone(&m_h);
+                    let a = Arc::clone(&a_h);
+                    async move {
+                        if headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer test-key")
+                        {
+                            a.store(true, Ordering::SeqCst);
+                        }
+                        StatusCode::from_u16(m.load(Ordering::SeqCst) as u16).unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/ready",
+                get(move || {
+                    let h = Arc::clone(&r_hits);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+
+        let url = spawn_test_router(app).await;
+        let client = FlareClient::new(&url, Some("test-key".into())).unwrap();
+
+        // /health 200 -> healthy, no /ready call, sends Authorization header.
+        mode.store(200, Ordering::SeqCst);
+        assert!(client.check_health().await.unwrap());
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 0);
+        assert!(saw_auth.load(Ordering::SeqCst));
+
+        // /health 503 (e.g. Gufo loading) -> unhealthy, no /ready call.
+        mode.store(503, Ordering::SeqCst);
+        assert!(!client.check_health().await.unwrap());
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 0);
+
+        // /health 404 -> falls back to /ready 200 -> healthy.
+        mode.store(404, Ordering::SeqCst);
+        assert!(client.check_health().await.unwrap());
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn count_tokens_anthropic_strict_vs_tokenize_fallback() {
+        use axum::Json as AxJson;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use std::sync::atomic::AtomicBool;
+
+        let allow_template = Arc::new(AtomicBool::new(true));
+        let at = Arc::clone(&allow_template);
+        let app = axum::Router::new()
+            .route(
+                "/v1/messages/count_tokens",
+                post(|| async { (StatusCode::NOT_FOUND, "no count_tokens") }),
+            )
+            .route(
+                "/apply-template",
+                post(move |AxJson(body): AxJson<Value>| {
+                    let allow = Arc::clone(&at);
+                    async move {
+                        if !allow.load(Ordering::SeqCst) {
+                            return (StatusCode::NOT_FOUND, AxJson(json!({})));
+                        }
+                        let msg = body["messages"][0]["content"].as_str().unwrap_or("");
+                        (
+                            StatusCode::OK,
+                            AxJson(json!({ "prompt": format!("<|user|>{msg}<|end|>") })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/tokenize",
+                post(|AxJson(body): AxJson<Value>| async move {
+                    let content = body["content"].as_str().unwrap_or("");
+                    let add_special = body["add_special"].as_bool().unwrap_or(false);
+                    let mut n = content.split_whitespace().count();
+                    if add_special {
+                        n += 1;
+                    }
+                    if content.contains("<|user|>") {
+                        n += 2;
+                    }
+                    AxJson(json!({ "tokens": vec![0; n] }))
+                }),
+            );
+
+        let url = spawn_test_router(app).await;
+        let client = FlareClient::new(&url, None).unwrap();
+        let plain = [json!({"role": "user", "content": "hello world"})];
+
+        // Strict Anthropic call must surface HTTP 404 instead of falling back.
+        let strict_err = client
+            .count_tokens_anthropic("m", &plain)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            strict_err,
+            CountTokensError::HttpStatus { status: 404, .. }
+        ));
+
+        // Calibration helper prefers /apply-template + /tokenize (add_special: false).
+        assert_eq!(client.count_tokens("m", &plain).await.unwrap(), 4);
+
+        // When /apply-template is absent, plain-text fallback uses /tokenize (add_special: true).
+        allow_template.store(false, Ordering::SeqCst);
+        assert_eq!(client.count_tokens("m", &plain).await.unwrap(), 3);
+
+        // Multimodal content must refuse silent lossy fallback when /apply-template is absent.
+        let mm = [json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "describe this" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+            ]
+        })];
+        let mm_err = client.count_tokens("m", &mm).await.unwrap_err().to_string();
+        assert!(mm_err.contains("multimodal"));
+    }
+
+    #[tokio::test]
+    async fn smoke_and_mixed_handle_unsupported_anthropic_on_llamacpp() {
+        use axum::Json as AxJson;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use std::sync::atomic::AtomicUsize;
+
+        let chat_hits = Arc::new(AtomicUsize::new(0));
+        let ch = Arc::clone(&chat_hits);
+        let app = axum::Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/metrics",
+                get(|| async {
+                    "\
+llamacpp:prompt_tokens_total 100
+llamacpp:tokens_predicted_total 50
+llamacpp:n_decode_total 10
+llamacpp:requests_processing 0
+llamacpp:requests_deferred 0
+llamacpp:kv_cache_usage_ratio 0.05
+"
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(|| async { (StatusCode::NOT_FOUND, "unsupported") }),
+            )
+            .route(
+                "/v1/messages/count_tokens",
+                post(|| async { (StatusCode::NOT_FOUND, "unsupported") }),
+            )
+            .route(
+                "/v1/responses",
+                post(|| async { (StatusCode::NOT_FOUND, "unsupported") }),
+            )
+            .route(
+                "/tokenize",
+                post(|| async { AxJson(json!({ "tokens": [1, 2, 3, 4, 5] })) }),
+            )
+            .route(
+                "/v1/completions",
+                post(|| async {
+                    AxJson(json!({
+                        "choices": [{ "text": "hello", "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": 5, "completion_tokens": 1 }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |AxJson(body): AxJson<Value>| {
+                    let hits = Arc::clone(&ch);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let is_stream = body["stream"].as_bool().unwrap_or(false);
+                        let text = if body.get("response_format").is_some() {
+                            r#"{"star":"Sirius","spectral_class":"A1V","distance_ly":8.6}"#
+                        } else {
+                            "2 3 5 7 11 13"
+                        };
+                        if is_stream {
+                            let chunk = json!({
+                                "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": "stop" }],
+                                "usage": { "prompt_tokens": 8, "completion_tokens": 4 }
+                            });
+                            let body_s = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                                body_s,
+                            )
+                                .into_response()
+                        } else {
+                            AxJson(json!({
+                                "choices": [{ "index": 0, "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }],
+                                "usage": { "prompt_tokens": 8, "completion_tokens": 4 }
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let url = spawn_test_router(app).await;
+        let client = FlareClient::new(&url, None).unwrap();
+        let model = ModelInfo {
+            id: "mock-llama".into(),
+            engine: EngineKind::LlamaCpp,
+            max_model_len: Some(32768),
+            allow_logprobs: false,
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+
+        // Smoke suite must mark Anthropic count_tokens as SKIPPED (not false-PASS via /tokenize).
+        let smoke = crate::suites::smoke::run_smoke_suite(&client, &model, 42, &cancel, &|_| {})
+            .await;
+        let ct_check = smoke
+            .checks
+            .iter()
+            .find(|c| c.name == "Anthropic count_tokens")
+            .unwrap();
+        assert!(
+            ct_check.skipped,
+            "count_tokens should be skipped, got: {ct_check:?}"
+        );
+        let kv_check = smoke
+            .checks
+            .iter()
+            .find(|c| c.name == "Mid-Stream Cancel & KV Recovery")
+            .unwrap();
+        assert!(kv_check.passed, "kv check failed: {kv_check:?}");
+        assert!(kv_check.detail.contains("kv_used:5.0%"));
+
+        // Mixed suite must rewrite Anthropic events to ChatCompletions and record them cleanly.
+        chat_hits.store(0, Ordering::SeqCst);
+        let events = vec![crate::models::MixedTraceEvent {
+            event_id: 1,
+            session_id: "s1".into(),
+            turn_index: 0,
+            arrival_offset_ms: 0,
+            kind: "warm_chat".into(),
+            protocol: ApiProtocol::AnthropicMessages,
+            max_tokens: 16,
+            prompt_seed: 42,
+            target_context_tokens: 32,
+            messages: vec![crate::models::TraceMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            needle_expected: None,
+        }];
+        let tmp = tempfile::tempdir().unwrap();
+        let trace_path = tmp.path().join("trace.jsonl");
+        let line = serde_json::to_string(&events[0]).unwrap();
+        std::fs::write(&trace_path, format!("{line}\n")).unwrap();
+        let mixed_res = crate::suites::mixed::run_mixed_suite(
+            &client,
+            &model,
+            42,
+            7,
+            crate::cli::Profile::Quick,
+            1,
+            None,
+            Some(trace_path.as_path()),
+            &cancel,
+            &|_| {},
+        )
+        .await;
+        assert_eq!(mixed_res.requests_ok, 1);
+        assert_eq!(mixed_res.requests_failed, 0);
+        assert_eq!(chat_hits.load(Ordering::SeqCst), 1);
+        assert!(mixed_res.min_free_pages.is_none());
     }
 }

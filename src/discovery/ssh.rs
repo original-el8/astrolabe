@@ -18,6 +18,7 @@ nvidia-smi --query-gpu=index,uuid,name,compute_cap,memory.total,memory.free,util
 || nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,utilization.memory,temperature.gpu,clocks.current.sm,clocks.max.sm,power.draw,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null \
 || true; \
 echo ---AMDGPU---; \
+amd_found=; \
 for d in /sys/class/drm/card*/device; do \
   [ -d \\\"\\$d\\\" ] || continue; \
   base=\\$(basename \\\"\\$(dirname \\\"\\$d\\\")\\\"); \
@@ -26,8 +27,10 @@ for d in /sys/class/drm/card*/device; do \
   [ \\\"\\$v\\\" = 0x1002 ] || continue; \
   drv=\\$(basename \\\"\\$(readlink -f \\\"\\$d/driver\\\" 2>/dev/null)\\\" 2>/dev/null || true); \
   [ \\\"\\$drv\\\" = amdgpu ] || continue; \
+  amd_found=1; \
   echo CARD_START; \
   echo card=\\$base; \
+  for r in \\\"\\$d\\\"/drm/renderD*; do [ -e \\\"\\$r\\\" ] && echo render=\\$(basename \\\"\\$r\\\") && break; done; \
   echo pci_dev=\\$(cat \\\"\\$d/device\\\" 2>/dev/null || true); \
   [ -r \\\"\\$d/unique_id\\\" ] && echo unique_id=\\$(cat \\\"\\$d/unique_id\\\" 2>/dev/null || true); \
   [ -r \\\"\\$d/product_name\\\" ] && echo \\\"product_name=\\$(cat \\\"\\$d/product_name\\\" 2>/dev/null || true)\\\"; \
@@ -62,15 +65,17 @@ grep -E \\\"^MemTotal:|^MemAvailable:\\\" /proc/meminfo 2>/dev/null || true; \
 echo ---PROC---; \
 nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name --format=csv,noheader 2>/dev/null || true; \
 echo ---AMDPROC---; \
-for p in /proc/[0-9]*; do \
-  [ -r \\\"\\$p/comm\\\" ] || continue; \
-  c=\\$(cat \\\"\\$p/comm\\\" 2>/dev/null || true); \
-  case \\\"\\$c\\\" in *gufo*|*llama-server*|*flare*|*helios*) ;; *) continue ;; esac; \
-  for fd in \\\"\\$p\\\"/fd/*; do \
-    t=\\$(readlink \\\"\\$fd\\\" 2>/dev/null || true); \
-    case \\\"\\$t\\\" in /dev/dri/renderD*|/dev/kfd) echo \\\"\\$c\\\"; break ;; esac; \
-  done; \
-done 2>/dev/null || true\"";
+if [ -n \\\"\\$amd_found\\\" ]; then \
+  for p in /proc/[0-9]*; do \
+    [ -r \\\"\\$p/comm\\\" ] || continue; \
+    c=\\$(cat \\\"\\$p/comm\\\" 2>/dev/null || true); \
+    case \\\"\\$c\\\" in *gufo*|*llama-server*|*flare*|*helios*) ;; *) continue ;; esac; \
+    for fd in \\\"\\$p\\\"/fd/*; do \
+      t=\\$(readlink \\\"\\$fd\\\" 2>/dev/null || true); \
+      case \\\"\\$t\\\" in /dev/dri/renderD*) basename \\\"\\$t\\\" ;; /dev/kfd) echo kfd ;; esac; \
+    done; \
+  done 2>/dev/null | sort -u || true; \
+fi\"";
 
 /// Builds ordered candidate SSH destinations for a remote Flare instance.
 ///
@@ -381,7 +386,8 @@ pub(crate) fn parse_remote_telemetry(
     let mut mem_total_bytes = 0u64;
     let mut mem_avail_bytes = 0u64;
     let mut flare_gpu_uuids: HashSet<String> = HashSet::new();
-    let mut amd_proc_active = false;
+    let mut active_amd_renders: HashSet<String> = HashSet::new();
+    let mut amd_kfd_active = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -448,8 +454,12 @@ pub(crate) fn parse_remote_telemetry(
                 }
             }
             "AMDPROC" => {
-                if !trimmed.is_empty() {
-                    amd_proc_active = true;
+                if trimmed == "kfd" {
+                    amd_kfd_active = true;
+                } else if trimmed.starts_with("renderD") {
+                    active_amd_renders.insert(trimmed.to_string());
+                } else if !trimmed.is_empty() {
+                    amd_kfd_active = true;
                 }
             }
             _ => {}
@@ -483,7 +493,8 @@ pub(crate) fn parse_remote_telemetry(
         &remote_host,
         nvidia_gpus.len() as u32,
         mem_total_bytes,
-        amd_proc_active,
+        &active_amd_renders,
+        amd_kfd_active,
         has_nvidia,
     );
     let has_amd = !amd_gpus.is_empty();
@@ -701,6 +712,7 @@ hybrid-node
 ---AMDGPU---
 CARD_START
 card=card2
+render=renderD128
 pci_dev=0x1586
 busy=0
 vram_total=536870912
@@ -729,10 +741,10 @@ GPU-4090, 1234, /usr/local/bin/llama-server
         assert_eq!(amd.index, 1);
         assert!(!amd.used_by_flare);
 
-        // Now flip attribution to gufo on AMD APU
+        // Now flip attribution to gufo on AMD APU via its render node
         let raw_amd_active = raw
             .replace("GPU-4090, 1234, /usr/local/bin/llama-server", "")
-            .replace("---AMDPROC---\n", "---AMDPROC---\ngufo\n");
+            .replace("---AMDPROC---\n", "---AMDPROC---\nrenderD128\n");
         let topo2 = parse_remote_telemetry(&raw_amd_active, "hybrid-node").unwrap();
         assert!(!topo2.hosts[0].gpus[0].used_by_flare);
         assert!(topo2.hosts[0].gpus[1].used_by_flare);

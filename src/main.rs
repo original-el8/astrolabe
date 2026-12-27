@@ -754,10 +754,12 @@ mod integration_tests {
             ..Default::default()
         };
         let discovered = discover_instances(&opts).await;
-        let inst = discovered
+        let matches: Vec<_> = discovered
             .iter()
-            .find(|i| i.base_url == base_url)
-            .expect("mock helios server should be discovered");
+            .filter(|i| i.base_url == base_url)
+            .collect();
+        assert_eq!(matches.len(), 1, "mock helios server should be discovered once");
+        let inst = matches[0];
         assert!(inst.healthy);
         assert_eq!(inst.model.as_ref().unwrap().id, "mock-flare-model");
 

@@ -140,7 +140,7 @@ Standard LLM benchmark scripts often get fooled by silent prefix-cache hits, col
 
 | Target Type | Mode Badge | How It Works |
 | :--- | :--- | :--- |
-| **Local Server** (`127.0.0.1` / same host) | `[local-nvml]` · `[local-amd]` · `[local-hybrid]` | Queries `libnvidia-ml.so.1` via `libloading` and/or Linux `amdgpu` sysfs (`/sys/class/drm/card*/device`) with per-PID attribution and `/proc/meminfo` unified-memory support (GB10 / DGX Spark, Strix Halo APUs) — no `rocm-smi`/`amd-smi` required. |
+| **Local Server** (`127.0.0.1` / same host) | `[local-nvml]` · `[local-amd]` · `[local-hybrid]` | Queries `libnvidia-ml.so.1` via `libloading` and/or Linux `amdgpu` sysfs (`/sys/class/drm/card*/device`) with per-PID compute/DRM `renderD*` attribution (`/dev/kfd` falls back to all AMD cards) and `/proc/meminfo` unified-memory support (GB10 / DGX Spark, Strix Halo APUs) — no `rocm-smi`/`amd-smi` required. |
 | **Remote Standalone** (LAN mDNS or `--url`) | `[ssh-nvml]` · `[ssh-amd]` · `[ssh-hybrid]` | Automatically probes SSH (`BatchMode=yes`, `ConnectTimeout=2`, OpenSSH `ControlMaster` multiplexing) using mDNS short hostname (matching `~/.ssh/config`) then host/IP, running `nvidia-smi` + `amdgpu` sysfs in a single POSIX `sh` roundtrip per poll. |
 | **Orbit Cluster** (`~/.config/flare/orbit.toml`) | `[orbit]` | Queries the Orbit v6 encrypted controller for multi-host topology and exact `group → rank → GPU` telemetry. |
 | **Remote HTTP-only** (no SSH / no Orbit) | `[remote-http-only]` | Still displays full live engine `/metrics` (KV pool/usage, `steps/s`, `MTP%`, `tok/step`). |

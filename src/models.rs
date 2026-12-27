@@ -33,6 +33,10 @@ pub struct HeliosMetrics {
     pub free_pages: u64,
     pub total_pages: u64,
     pub page_tokens: u64,
+    /// Optional `[0.0, 1.0]` KV cache utilization ratio reported by Prometheus engines
+    /// without discrete page-pool counts.
+    #[serde(default)]
+    pub kv_usage_ratio: Option<f64>,
     pub host_hits: u64,
     pub host_reused_tokens: u64,
     pub host_memory_records: u64,
@@ -44,6 +48,19 @@ pub struct HeliosMetrics {
     pub input_decoded_images_total: u64,
     pub input_prepared_images_total: u64,
     pub input_cache_payload_hits_total: u64,
+}
+
+impl HeliosMetrics {
+    /// Returns KV cache utilization ratio in `0.0..=1.0`, preferring real page counts
+    /// when present and falling back to Prometheus `kv_usage_ratio`.
+    pub fn kv_used_ratio(&self) -> Option<f64> {
+        if self.total_pages > 0 {
+            let used = self.total_pages.saturating_sub(self.free_pages);
+            Some((used as f64 / self.total_pages as f64).clamp(0.0, 1.0))
+        } else {
+            self.kv_usage_ratio.map(|r| r.clamp(0.0, 1.0))
+        }
+    }
 }
 
 /// Delta computed between two Helios metric snapshots (after - before).

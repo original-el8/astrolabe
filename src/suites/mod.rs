@@ -171,10 +171,7 @@ pub async fn run_all_suites(
                         if let Some((_, latest)) = metrics_ring.back() {
                             server_active = latest.active;
                             server_pending = latest.pending;
-                            if latest.total_pages > 0 {
-                                let used = latest.total_pages.saturating_sub(latest.free_pages);
-                                kv_used_pct = Some((used as f64 / latest.total_pages as f64) * 100.0);
-                            }
+                            kv_used_pct = latest.kv_used_ratio().map(|r| r * 100.0);
                         }
                         if let (Some((t0, m0)), Some((t1, m1))) = (metrics_ring.front(), metrics_ring.back()) {
                             let dt = t1.duration_since(*t0).as_secs_f64();
@@ -246,20 +243,20 @@ pub async fn run_all_suites(
             && !config.no_thinking
             && obs.reasoning_tokens_est > 0
         {
-            let mut probe = ChatRequest::simple(&model.id, "Reply OK.", 48);
-            probe.stream = false;
             let mut extra = serde_json::Map::new();
             model.apply_thinking_controls(&mut extra, false, Some(32));
             if !extra.is_empty() {
+                let mut probe = ChatRequest::simple(&model.id, "Reply OK.", 48);
+                probe.stream = false;
                 probe.extra = Some(extra);
-            }
-            let probe_obs = client.chat_completions(&probe, Some(&cancel)).await;
-            if probe_obs.ok {
-                effective_thinking_budget = Some(64);
-                emit(SuiteEvent::Status(
-                    "Thinking model detected — auto-capping reasoning at 64 tok (use --thinking-budget 0 for uncapped)."
-                        .into(),
-                ));
+                let probe_obs = client.chat_completions(&probe, Some(&cancel)).await;
+                if probe_obs.ok {
+                    effective_thinking_budget = Some(64);
+                    emit(SuiteEvent::Status(
+                        "Thinking model detected — auto-capping reasoning at 64 tok (use --thinking-budget 0 for uncapped)."
+                            .into(),
+                    ));
+                }
             }
         }
         Some(ms)

@@ -2036,21 +2036,6 @@ fn draw_topology(frame: &mut Frame, area: Rect, app: &AppState) {
         .or_else(|| app.selected_instance().and_then(|i| i.initial_metrics.as_ref()));
     let (ratio, label) = if let Some(m) = metrics
         && m.total_pages > 0
-        && m.page_tokens == 0
-    {
-        let used = m.total_pages.saturating_sub(m.free_pages);
-        let pct = (used as f64 / m.total_pages as f64).clamp(0.0, 1.0);
-        (
-            pct,
-            format!(
-                "KV Usage: {:.1}% | active={} pending={}",
-                pct * 100.0,
-                m.active,
-                m.pending
-            ),
-        )
-    } else if let Some(m) = metrics
-        && m.total_pages > 0
     {
         let used = m.total_pages.saturating_sub(m.free_pages);
         let pct = (used as f64 / m.total_pages as f64).clamp(0.0, 1.0);
@@ -2059,6 +2044,18 @@ fn draw_topology(frame: &mut Frame, area: Rect, app: &AppState) {
             format!(
                 "KV Pool: {used}/{} pages used ({} cached, {} free, {} tok/page) | active={} pending={}",
                 m.total_pages, m.cached_pages, m.free_pages, m.page_tokens, m.active, m.pending
+            ),
+        )
+    } else if let Some(m) = metrics
+        && let Some(pct) = m.kv_used_ratio()
+    {
+        (
+            pct,
+            format!(
+                "KV Usage: {:.1}% | active={} pending={}",
+                pct * 100.0,
+                m.active,
+                m.pending
             ),
         )
     } else {

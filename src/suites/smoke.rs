@@ -3,7 +3,10 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::{AnthropicRequest, ChatRequest, CompletionRequest, FlareClient, ResponsesRequest};
+use crate::client::{
+    AnthropicRequest, ChatRequest, CompletionRequest, CountTokensError, FlareClient,
+    ResponsesRequest,
+};
 use crate::models::{
     ApiProtocol, EngineKind, HeliosMetricsDelta, ModelInfo, SmokeCheckResult, SmokeSuiteResult,
 };
@@ -174,7 +177,7 @@ pub async fn run_smoke_suite(
     if !cancel.is_cancelled() {
         let t0 = Instant::now();
         let ct_res = client
-            .count_tokens(
+            .count_tokens_anthropic(
                 &model.id,
                 &[json!({"role": "user", "content": "Measure exact token count for Astrolabe."})],
             )
@@ -183,14 +186,12 @@ pub async fn run_smoke_suite(
         let (passed, skipped, detail) = match ct_res {
             Ok(n) if n > 0 => (true, false, format!("input_tokens={n}")),
             Ok(n) => (false, false, format!("unexpected token count {n}")),
-            Err(e) => {
-                let msg = e.to_string();
-                if should_skip_optional_error(model, &msg) {
-                    (true, true, format!("not supported by {}", model.engine.label()))
-                } else {
-                    (false, false, msg)
-                }
+            Err(CountTokensError::HttpStatus { status, .. })
+                if should_skip_optional_status(model, status) =>
+            {
+                (true, true, format!("not supported by {}", model.engine.label()))
             }
+            Err(e) => (false, false, e.to_string()),
         };
         push(
             &mut checks,
@@ -538,19 +539,6 @@ pub async fn run_smoke_suite(
         let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
 
         let (pages_ok, page_note) = match (m_before, m_after) {
-            (Some(b), Some(a)) if a.total_pages > 0 && a.page_tokens == 0 => {
-                let used_pct = (a.total_pages.saturating_sub(a.free_pages) as f64
-                    / a.total_pages as f64)
-                    * 100.0;
-                let ok = a.active == 0 && a.free_pages > 0;
-                (
-                    ok,
-                    format!(
-                        "active:{}->{} kv_used:{used_pct:.1}%",
-                        b.active, a.active
-                    ),
-                )
-            }
             (Some(b), Some(a)) if a.total_pages > 0 => {
                 let accounted_after = a.free_pages + a.cached_pages;
                 let ok = a.active == 0 && accounted_after <= a.total_pages && a.free_pages > 0;
@@ -559,6 +547,19 @@ pub async fn run_smoke_suite(
                     format!(
                         "active:{}->{} free:{}/{} cached:{}",
                         b.active, a.active, a.free_pages, a.total_pages, a.cached_pages
+                    ),
+                )
+            }
+            (Some(b), Some(a)) if a.kv_usage_ratio.is_some() => {
+                let ratio = a.kv_usage_ratio.unwrap_or(0.0).clamp(0.0, 1.0);
+                let ok = a.active == 0 && ratio < 1.0;
+                (
+                    ok,
+                    format!(
+                        "active:{}->{} kv_used:{:.1}%",
+                        b.active,
+                        a.active,
+                        ratio * 100.0
                     ),
                 )
             }
@@ -658,18 +659,6 @@ pub async fn run_smoke_suite(
 fn should_skip_optional_status(model: &ModelInfo, status: u16) -> bool {
     !matches!(model.engine, EngineKind::Flare | EngineKind::Gufo)
         && matches!(status, 404 | 405 | 501)
-}
-
-fn should_skip_optional_error(model: &ModelInfo, err: &str) -> bool {
-    if matches!(model.engine, EngineKind::Flare | EngineKind::Gufo) {
-        return false;
-    }
-    let lower = err.to_ascii_lowercase();
-    lower.contains("http 404")
-        || lower.contains("http 405")
-        || lower.contains("http 501")
-        || lower.contains("not implemented")
-        || lower.contains("not found")
 }
 
 fn fmt_opt_ms(v: Option<f64>) -> String {
